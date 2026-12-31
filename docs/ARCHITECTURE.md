@@ -24,8 +24,10 @@ Chess.com / Lichess public APIs
 
 - `index.html`: semantic app shell, design system, responsive board styles, and print styles.
 - `app.js`: rendering, event delegation, API clients, sync jobs, IndexedDB access, Stockfish UCI client, review and puzzle interactions.
-- `core.js`: DOM-independent chess/data helpers. This file is directly unit-tested in Node.
-- `sw.js`: same-origin app-shell cache. Cross-origin API requests bypass it.
+- `core.js`: DOM-independent chess/data helpers, including visible-ply evaluation lookup and arrow validation. This file is directly unit-tested in Node.
+- `board-assets.js`: generated data URLs for the local wooden textures and Merida SVG pieces; no runtime image requests.
+- `postmortem.html`: generated standalone/raw build. `scripts/build-standalone.py` bundles a classic script and embeds the worker and WASM as Blob URLs.
+- `sw.js`: same-origin app-shell cache. Cross-origin API requests bypass it; the standalone build does not register it.
 - `vendor/`: pinned chess.js ESM and single-threaded Stockfish browser WASM.
 
 ## Game normalization
@@ -66,6 +68,16 @@ rawCpLoss = max(0, before.cp + after.cp)
 This avoids two searches per move while preserving the eval swing. Mate scores remain in `beforeCp`, `afterCp`, and `mate`; aggregate `cpLoss` is capped at 1,000. Terminal checkmate/draw positions use explicit terminal evals instead of asking Stockfish to search a position with no legal move.
 
 The principal variation is replayed through chess.js before it is saved or shown as SAN. An invalid PV is truncated rather than displayed as a legal line.
+
+## Review positions and annotations
+
+`analysis.evals[ply]` describes the position currently displayed at `ply`; `analysis.moves[ply]` is the fallback for older records without a separate eval array. Review therefore shows the recommendation for the visible position rather than the recommendation for the preceding move. Left/Right keys and Previous/Next buttons use the same bounded ply setter.
+
+User-drawn arrows are stored as `game.customArrows[ply]`, with square validation, deduplication, and a 12-arrow limit. They are yellow and separate from the blue engine arrow. Because they live on the normalized game record, IndexedDB backups and imports include them automatically. Sounds are generated with Web Audio only after a user interaction and can be disabled.
+
+## Standalone and raw HTML
+
+The modular site uses ES modules and needs HTTP. The optional builder creates an IIFE bundle, replaces the Stockfish worker URL with a Blob URL, embeds the pinned worker source and WASM bytes, and inlines all application/artwork data. It refuses to ship unresolved worker URLs or external script/stylesheet references. `file://` storage and CORS behavior vary by browser; static HTTP hosting is recommended for consistent API imports. The raw download button fetches this generated file over HTTP, or downloads a clean local standalone copy when already opened through `file://` (dynamic game panels are cleared first).
 
 ## Jobs and persistence
 

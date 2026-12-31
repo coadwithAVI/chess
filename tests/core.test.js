@@ -5,6 +5,7 @@ import {
   cpToWinPercent, classifyMove, parsePgn, normalizeLichessGame, gameFromPgn,
   buildReport, buildWeaknesses, schedulePuzzle, parseLichessPuzzlePayload,
   annotatePgn, analysisAcpl, timeControlLabel, timeControlSeconds, detectTacticalThemes, generatePuzzles,
+  reviewEvalAtPly, normalizeReviewArrows,
 } from '../core.js';
 
 const PGN = `[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n[Result "1-0"]\n[ECO "C20"]\n[Opening "King's Pawn Game"]\n\n1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0`;
@@ -186,4 +187,27 @@ test('annotated PGN remains parseable by chess.js', () => {
   const annotated = annotatePgn(game, analysis);
   assert.doesNotThrow(() => parsePgn(annotated));
   assert.match(annotated, /Postmortem: Blunder/);
+});
+
+test('Review reads the evaluation for the visible position, not the previous move', () => {
+  const analysis = {
+    evals: [{ cp: 20, bestMove: 'e2e4' }, { cp: -30, bestMove: 'e7e5' }, { cp: 40, bestMove: 'g1f3' }],
+    moves: [{ bestMove: 'e2e4' }, { bestMove: 'e7e5' }],
+  };
+  assert.equal(reviewEvalAtPly(analysis, 0).bestMove, 'e2e4');
+  assert.equal(reviewEvalAtPly(analysis, 1).bestMove, 'e7e5');
+  assert.equal(reviewEvalAtPly(analysis, 2).bestMove, 'g1f3');
+  assert.equal(reviewEvalAtPly(analysis, 3), null);
+  assert.equal(reviewEvalAtPly({ moves: [{ bestMove: 'd2d4' }, { bestMove: 'd7d5' }] }, 1).bestMove, 'd7d5');
+});
+
+test('custom Review arrows are square-safe, deduplicated, and bounded', () => {
+  assert.deepEqual(normalizeReviewArrows([
+    { from: 'e2', to: 'e4' }, { from: 'e2', to: 'e4' },
+    { from: 'bad', to: 'e4' }, { from: 'e2', to: 'e2' }, null,
+  ]), [{ from: 'e2', to: 'e4' }]);
+  const squares = 'abcdefgh'.split('').flatMap((file) => '12345678'.split('').map((rank) => `${file}${rank}`));
+  const arrows = squares.flatMap((from, index) => squares.slice(index + 1).map((to) => ({ from, to }))).slice(0, 20);
+  assert.equal(normalizeReviewArrows(arrows).length, 12);
+  assert.deepEqual(normalizeReviewArrows(null), []);
 });
