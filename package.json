@@ -1,0 +1,13 @@
+{
+  "name": "postmortem-chess-coach",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-first chess game analysis and training, powered by real Chess.com/Lichess data and Stockfish WASM.",
+  "scripts": {
+    "start": "python3 -m http.server 8000 --bind 0.0.0.0",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {},
+  "license": "MIT"
+}
