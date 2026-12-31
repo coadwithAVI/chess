@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: postmortem
+    runtime: node
+    plan: starter
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: postmortem-review-data
+      mountPath: /var/data
+      sizeGB: 5
