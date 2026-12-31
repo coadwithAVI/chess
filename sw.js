@@ -1,5 +1,5 @@
 /* Postmortem app-shell cache. API responses and private data are never cached here. */
-const CACHE = 'postmortem-shell-v3';
+const CACHE = 'postmortem-shell-v4';
 const SHELL = [
   './', './index.html', './app.js', './core.js',
   './vendor/chess.js', './vendor/stockfish-19-lite-single.js', './vendor/stockfish-19-lite-single.wasm',

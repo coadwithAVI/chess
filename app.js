@@ -230,7 +230,22 @@ function icon(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="curre
 function renderNav() {
   const player = activePlayer();
   const counts = { games: playerGames(player).length, report: state.reports.filter((report) => report.playerId === player?.id).length, puzzles: puzzlesForPlayer(player).length };
-  $('#nav').innerHTML = TABS.map(([tab, label, iconName]) => `<button class="nav-item ${state.tab === tab ? 'active' : ''}" data-tab="${tab}">${icon(iconName)}<span>${label}</span>${counts[tab] != null && counts[tab] ? `<span class="nav-count">${counts[tab]}</span>` : ''}</button>`).join('');
+  const nav = $('#nav');
+  // Keep the buttons attached while search, sync, and analysis rerender the view.
+  // Replacing the nav on every render can detach a button during a click.
+  if (nav.children.length !== TABS.length) {
+    nav.innerHTML = TABS.map(([tab, label, iconName]) => `<button class="nav-item" data-tab="${tab}">${icon(iconName)}<span>${label}</span></button>`).join('');
+  }
+  for (const [tab] of TABS) {
+    const button = nav.querySelector(`[data-tab="${tab}"]`);
+    button.classList.toggle('active', state.tab === tab);
+    const count = counts[tab];
+    let badge = button.querySelector('.nav-count');
+    if (count) {
+      if (!badge) { badge = document.createElement('span'); badge.className = 'nav-count'; button.append(badge); }
+      badge.textContent = count;
+    } else badge?.remove();
+  }
   const titles = Object.fromEntries(TABS.map(([tab, label]) => [tab, label]));
   $('#crumb').innerHTML = `Workspace <strong>/ ${titles[state.tab] || 'Dashboard'}</strong>`;
   $('#top-sync').disabled = !player;

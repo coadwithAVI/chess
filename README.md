@@ -12,12 +12,26 @@ The core app has no build step and no npm dependencies to install.
 python3 -m http.server 8000 --bind 0.0.0.0
 ```
 
-Open `http://localhost:8000`. Use a static HTTP host such as GitHub Pages for sharing. Do **not** open `index.html` through `file://`: ES modules, Web Workers, and WASM need an HTTP origin. The single-threaded Stockfish build does not require COOP/COEP cross-origin isolation headers.
+Open `http://localhost:8000`. Use a static HTTP host such as GitHub Pages for sharing. Do **not** open the modular `index.html` through `file://`: ES modules, Web Workers, and WASM need an HTTP origin. The single-threaded Stockfish build does not require COOP/COEP cross-origin isolation headers.
 
 ```bash
 npm test                 # pure parsing, scoring, report, and puzzle tests
 npm start                # same static server as above
 ```
+
+## Share as one HTML file
+
+**`postmortem.html` is the shareable single-file build.** It contains the app, chess.js, the Stockfish worker, and the real Stockfish WASM binary; no sidecar JavaScript or WASM files are needed. Download or share that one file and open it in Chromium. It was tested both over HTTP and directly through `file://`.
+
+For the most consistent storage and API behavior across browsers, host `postmortem.html` on any static HTTP host. Browser `file://` origin policies can vary, and live Chess.com/Lichess requests still require internet access and may be subject to CORS. The standalone file does not register a service worker; keep a local copy for offline use. The modular `index.html` + `sw.js` version provides service-worker offline reloading when hosted over HTTP.
+
+To regenerate the standalone file after changing the source:
+
+```bash
+python3 scripts/build-standalone.py
+```
+
+The optional build script uses Node/npm/npx and pinned esbuild `0.25.0`; the normal app itself still has no build step.
 
 ## Connect real games
 
@@ -93,10 +107,12 @@ A service worker caches the app shell and pinned engine assets after the first s
 ## Project layout
 
 ```text
-index.html                 app shell and responsive/print styles
+index.html                 modular app shell and responsive/print styles
+postmortem.html            self-contained shareable build (app + real engine)
 app.js                     UI, API clients, IndexedDB, Stockfish worker client
 core.js                    pure parsing, scoring, reports, puzzles, PGN helpers
-sw.js                      offline app-shell cache
+scripts/build-standalone.py optional single-file build script
+sw.js                      offline app-shell cache for the modular app
 vendor/                    pinned chess.js and Stockfish WASM + licenses
 tests/core.test.js         offline unit tests
 docs/ARCHITECTURE.md       data flow and analysis algorithm
