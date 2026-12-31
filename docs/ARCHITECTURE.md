@@ -2,7 +2,7 @@
 
 ## Goals
 
-Postmortem is a static, local-first application. The browser is both the API client and the analysis runtime. There is no Postmortem backend, account system, analytics pipeline, or remote game database.
+Postmortem is a local-first application with an optional Render review-sharing service. The browser is both the public-API client and the Stockfish analysis runtime. Game records, PGNs, reports, puzzles, progress, and tokens remain in browser storage. The optional Node service stores only allow-listed completed engine reviews; it never performs analysis and has no account system or analytics pipeline.
 
 ```text
 Chess.com / Lichess public APIs
@@ -18,6 +18,9 @@ Chess.com / Lichess public APIs
               |
               v
  IndexedDB analyses -> reports + weakness evidence / puzzles / review
+              |
+              +-> optional Render completed-review store
+                    (allow-listed engine evidence only; persistent disk)
 ```
 
 ## Modules
@@ -25,6 +28,9 @@ Chess.com / Lichess public APIs
 - `index.html`: semantic app shell, design system, responsive board styles, and print styles.
 - `app.js`: rendering, event delegation, API clients, sync jobs, IndexedDB access, Stockfish UCI client, review and puzzle interactions.
 - `core.js`: DOM-independent chess/data helpers, including visible-ply evaluation lookup and arrow validation. This file is directly unit-tested in Node.
+- `review.js`: canonical initial-FEN/variant/main-line identity, strict payload allow-listing, and adaptation to a new player's game record.
+- `server.js`: dependency-free Node HTTP server for the static app and the completed-review API. `ReviewStore` writes atomic JSON files under `DATA_DIR`.
+- `render.yaml`: Render web-service blueprint with `/var/data` persistent-disk mount.
 - `board-assets.js`: generated data URLs for the local wooden textures and Merida SVG pieces; no runtime image requests.
 - `postmortem.html`: generated standalone/raw build. `scripts/build-standalone.py` bundles a classic script and embeds the worker and WASM as Blob URLs.
 - `sw.js`: same-origin app-shell cache. Cross-origin API requests bypass it; the standalone build does not register it.
@@ -43,6 +49,10 @@ Chess.com monthly records are parsed from their PGN. Lichess NDJSON records are 
 ```
 
 Every move retains `san`, `uci`, `before`, `after`, color, move number, and optional clock evidence. A malformed record is skipped with a visible warning; it is never replaced with a sample.
+
+Chess.com and Lichess source IDs are not unique to one player's library. When another username imports the same source game, `prepareGamesForPlayer` gives that player a collision-safe library ID instead of overwriting the first player's record. Sync deduplication uses the source game key within each player library.
+
+Review identity is deliberately different from library identity. `reviewKeyForGame` serializes the initial FEN, normalized variant, and every UCI move. Usernames, URLs, ratings, results, and import timestamps are excluded. This makes engine reuse independent of who imported the game; identical chess main lines intentionally share the same analysis, while any changed position or move produces a different key.
 
 ## Engine protocol
 
@@ -79,11 +89,19 @@ User-drawn arrows are stored as `game.customArrows[ply]`, with square validation
 
 The modular site uses ES modules and needs HTTP. The optional builder creates an IIFE bundle, replaces the Stockfish worker URL with a Blob URL, embeds the pinned worker source and WASM bytes, and inlines all application/artwork data. It refuses to ship unresolved worker URLs or external script/stylesheet references. `file://` storage and CORS behavior vary by browser; static HTTP hosting is recommended for consistent API imports. The raw download button fetches this generated file over HTTP, or downloads a clean local standalone copy when already opened through `file://` (dynamic game panels are cleared first).
 
+## Shared completed reviews
+
+`reviewRecordForAnalysis` accepts only a complete local analysis and passes it through `validateSharedReviewPayload`. The allow-list retains engine/depth/timestamps, move evidence, and position evaluations. It drops `gameId`, `playerId`, usernames, PGN, clocks, custom arrows, reports, puzzles, tokens, and unknown fields. The server applies the same validation again before writing.
+
+The browser sends `POST /api/reviews/lookup` with canonical keys in batches of at most 500 (larger imports are split into multiple requests) and `PUT /api/reviews` with one completed payload. `ReviewStore` hashes the full key with SHA-256 for the filename, writes a temporary file, and atomically renames it. A lookup verifies the stored key before returning it. The Render disk must persist across restarts; the blueprint uses the paid Starter plan because Render disks require a paid web-service plan. The local default is a temporary directory for development/tests.
+
+On import, startup, player switch, Review open, and recent-analysis selection, the app links matching local analyses and fetches missing shared copies. `adaptReviewForGame` verifies the key, every move, and every supplied eval FEN before saving. Current game moves supply import-specific metadata such as clocks; only engine-derived fields come from the saved review. Reused records receive the current `gameId` and `playerId`, so existing reports, puzzles, exports, and Review rendering continue to work. Analysis startup awaits an in-flight lookup before deciding whether to initialize Stockfish. Explicit **Re-analyze** bypasses reuse.
+
 ## Jobs and persistence
 
 Sync and analysis jobs are in-memory controllers with persisted results. Every few positions, the analysis object is written to IndexedDB. Stop saves a `paused` status. Reloading can resume from saved position evals when engine and depth match. A paused/error/analyzing record is not considered complete by reports or puzzle generation.
 
-Only one engine job runs at once. This prevents UCI commands from different games interleaving on the same worker.
+Only one engine job runs at once. This prevents UCI commands from different games interleaving on the same worker. Completed analyses are written locally before the optional publish request; a sharing failure never discards the local result. Older complete analyses can be published explicitly from Settings.
 
 ## Reports and evidence
 
@@ -106,4 +124,6 @@ Daily and themed puzzles come from Lichess responses. If an older response omits
 
 ## Privacy and offline behavior
 
-API calls go directly from the browser to Chess.com/Lichess. No game data is sent to another Postmortem service. Settings, a validated username/sync-timestamp index, active player, and access tokens live in localStorage; full player/game/analysis records live in IndexedDB. Access tokens are excluded from exports. The service worker caches static assets, not API responses or private records.
+Chess.com/Lichess API calls go directly from the browser. Settings, a validated username/sync-timestamp index, active player, and access tokens live in localStorage; full player/game/analysis records live in IndexedDB. Access tokens are excluded from exports. If sharing is enabled, only the allow-listed completed review payload is sent to the configured Render origin. Shared reviews are publicly queryable by game key; PGNs, player identities, clocks, reports, puzzles, progress, and tokens are not uploaded. Clearing local data does not delete published reviews.
+
+The service worker caches static assets, never `/api/` responses or private records. Offline mode retains local games and analyses; cross-device discovery requires connectivity and the review service. Static hosting and standalone `file://` remain useful for local-first use, with an HTTPS service URL required for cross-device sharing.

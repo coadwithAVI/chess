@@ -1,7 +1,7 @@
 /* Postmortem app-shell cache. API responses and private data are never cached here. */
-const CACHE = 'postmortem-shell-v4';
+const CACHE = 'postmortem-shell-v5';
 const SHELL = [
-  './', './index.html', './app.js', './core.js', './board-assets.js',
+  './', './index.html', './app.js', './core.js', './review.js', './board-assets.js',
   './vendor/chess.js', './vendor/stockfish-19-lite-single.js', './vendor/stockfish-19-lite-single.wasm',
 ];
 
@@ -17,7 +17,7 @@ self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return; // Chess.com/Lichess stay direct and uncached.
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return; // Public APIs and shared reviews stay uncached.
   event.respondWith(
     caches.match(request).then((cached) => cached || fetch(request).then((response) => {
       if (response.ok && (request.destination === 'script' || request.destination === 'style' || request.destination === 'worker' || request.destination === 'document' || request.destination === 'empty')) {

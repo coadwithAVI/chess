@@ -85,6 +85,51 @@ Both are fetched only on user action. The parser accepts `puzzle.fen` when suppl
 
 Themed practice is an on-demand public API source, not a bundled or fabricated puzzle bank. The API may require authentication for a particular request; that failure is surfaced rather than hidden.
 
+## Render completed-review API
+
+The optional `server.js` service serves the modular app and these same-origin endpoints. It requires no API key or account. CORS is enabled for public, credential-free requests so a static GitHub Pages deployment can use an HTTPS Render origin.
+
+### Health
+
+```http
+GET /api/health
+```
+
+Returns `{ "ok": true, "service": "postmortem-review-store" }` for the Render health check.
+
+### Batch lookup
+
+```http
+POST /api/reviews/lookup
+Content-Type: application/json
+
+{ "keys": ["postmortem-review-v1:..."] }
+```
+
+Accepts 1–500 canonical keys and returns `{ "reviews": [...] }`; missing keys are omitted. The browser splits larger library lookups into multiple requests of at most 500 keys. Requests are serialized and gently throttled by the browser. The server also applies a per-IP request limit and returns `429` with `Retry-After` when needed.
+
+### Publish a completed review
+
+```http
+PUT /api/reviews
+Content-Type: application/json
+
+{
+  "key": "postmortem-review-v1:...",
+  "review": {
+    "engine": "Stockfish 19 Lite WASM",
+    "depth": 10,
+    "completedAt": "...",
+    "moves": [],
+    "evals": []
+  }
+}
+```
+
+Only complete, validated review payloads are accepted. The server allow-lists fields again, so client-supplied `playerId`, `username`, `pgn`, clocks, reports, tokens, and unknown properties are discarded. `POST /api/reviews` is accepted as an alias for `PUT`.
+
+`ReviewStore` stores each record below `DATA_DIR/reviews` using a SHA-256 hash of the full key as its filename. Writes use a temporary file and atomic rename. Render must mount a persistent disk at `/var/data` (configured in `render.yaml`) for reviews to survive restarts. The default local data directory is under the system temporary directory and is intended for development/tests, not durable deployment.
+
 ## Error handling
 
 - **404:** check the username/resource; no player or game is created.
@@ -93,6 +138,7 @@ Themed practice is an on-demand public API source, not a bundled or fabricated p
 - **Network/CORS:** a specific host/connection message is shown with retry.
 - **Storage quota:** export/clear guidance is shown; no success is claimed for an unsaved write.
 - **Offline:** saved state remains available; new fetches and puzzles require connectivity.
+- **Review service unavailable/404:** the UI reports that shared lookup/publish failed; local analyses and same-device reuse remain available. Configure the Render URL in Settings for static or standalone hosting.
 
 ## Verification note
 

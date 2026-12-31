@@ -2,23 +2,31 @@
 
 **Know your game. Own your weaknesses.**
 
-Postmortem is a free, local-first chess coach. It imports your real games from Chess.com and Lichess, analyzes them with Stockfish WASM in your browser, and turns the saved evidence into reviews, reports, and training puzzles. There are no accounts, analytics, payments, sample games, or hardcoded statistics.
+Postmortem is a free, local-first chess coach. It imports your real games from Chess.com and Lichess, analyzes them with Stockfish WASM in your browser, and turns the saved evidence into reviews, reports, and training puzzles. There are no accounts, analytics, app paywalls, sample games, or hardcoded statistics. An optional Render web service can store **completed engine reviews only**, letting another username or device reuse the same review without running Stockfish again.
 
 ## Quick start
 
-The core app has no build step and no npm dependencies to install.
+The modular app has no build step and no npm runtime dependencies. The included Node server serves both the static app and the optional review API:
 
 ```bash
-python3 -m http.server 8000 --bind 0.0.0.0
+npm start                 # Node app + review API on 0.0.0.0:8000
+npm run start:static      # static-only alternative
+# or: python3 -m http.server 8000 --bind 0.0.0.0
 ```
 
-Open `http://localhost:8000`. Use a static HTTP host such as GitHub Pages for sharing. Do **not** open the modular `index.html` through `file://`: ES modules, Web Workers, and WASM need an HTTP origin. The single-threaded Stockfish build does not require COOP/COEP cross-origin isolation headers.
+Open the served app URL. For a static host such as GitHub Pages, use `npm run start:static` locally or deploy the static files; cross-device review sharing then requires the Render service URL in **Settings**. Do **not** open the modular `index.html` through `file://`: ES modules, Web Workers, and WASM need an HTTP origin. The single-threaded Stockfish build does not require COOP/COEP cross-origin isolation headers.
+
+### Render deployment
+
+`render.yaml` defines a Node web service, `/api/health`, and a persistent disk mounted at `/var/data`. It selects the paid **Starter** plan because Render persistent disks require a paid web-service plan; adjust the plan/disk in the Render dashboard if your deployment needs different resources. Deploy the repository as a Render Blueprint/web service with `node server.js` as the start command (the blueprint already supplies it). Keep the disk attached: Render's ephemeral filesystem is not a durable review database. No account, database credential, email collection, or external runtime package is required. Creating the Render service may incur the selected plan's charges; this repository change does not deploy it or make a payment.
+
+The Render origin serves the modular app and `/api` together, so the default blank **Render service URL** setting works without configuration. For GitHub Pages or standalone HTML, enter the Render service's `https://` origin in **Settings → Shared completed reviews**. The API allows cross-origin requests without credentials; tokens are never sent to it.
 
 For a double-clickable deliverable, use **`postmortem.html`**. It embeds the app, chess.js, local board/piece artwork, the Stockfish worker, and the real WASM binary. It was tested directly through `file://` in Chromium as well as over HTTP. Settings → **Download raw HTML** downloads that complete file; a raw static file is simply served bytes with an attachment disposition, and the browser—not a server—runs the inline classic script. Keep a local copy for offline use. Live Chess.com/Lichess imports still need internet and may be subject to CORS.
 
 ```bash
-npm test                 # pure parsing, scoring, report, review, and puzzle tests
-npm start                # same static server as above
+npm test                 # pure review, API persistence, parsing, scoring, report, and puzzle tests
+npm start                # Node app + review API (see above)
 python3 scripts/build-standalone.py  # regenerate postmortem.html (optional build)
 ```
 
@@ -58,6 +66,14 @@ Mate scores are retained in the raw eval fields. Their contribution to aggregate
 
 Review mode includes a touch-friendly wooden board with local classic SVG pieces, move list, eval bar/graph, best-move arrow, key-moment sidebar, try-it mode, and annotated PGN export. Use **Previous/Next** or the **Left/Right arrow keys** to step through plies. **Draw yellow arrows** lets you choose a starting square and destination; annotations are yellow, saved per game and ply, included in backups, and removable with **Clear yellow**. Optional generated move/capture/check/annotation sounds can be turned off in Settings. Partial, paused, failed, and complete analyses are visibly different; only complete analyses feed reports and generated puzzles.
 
+### Shared completed reviews
+
+A review's identity is the initial FEN, variant, and complete UCI main line—not a username, game URL, or player ID. Consequently, the same chess main line imported for another person or service has the same review key. Identical move sequences intentionally share engine evidence; a changed move or starting position gets a different key.
+
+With **Share completed reviews** enabled (the default), a newly completed analysis is published automatically. **Publish saved reviews** in Settings publishes older complete local analyses. When the same game is imported again, the app first checks local aliases and then the Render lookup API. A complete saved review is copied into IndexedDB under the current player's library ID and reopened without initializing Stockfish. **Re-analyze** remains an explicit fresh engine run.
+
+Only engine evaluations, principal variations, and move classifications are uploaded. Player IDs, usernames, PGNs, ratings, clocks, custom arrows, reports, puzzles, progress, and Lichess tokens are excluded by an allow-list on both client and server. Shared reviews are publicly queryable by their game key; they are not private account data. Clearing local data does not delete published reviews. If sharing is off, offline, or the service is unavailable, local reuse and local Stockfish analysis continue with an honest status message.
+
 ## Reports and training
 
 **Report** filters by date, color, and time control. A report contains observed overview statistics, ACPL and result charts, phase/theme counts, ranked weakness groups with clickable evidence, opening repertoire, per-game summaries, and a training plan. Small groups are labelled **early signal** rather than presented as statistical proof.
@@ -90,6 +106,7 @@ The puzzle player validates moves, supports hints and solutions, auto-plays supp
 | IndexedDB `puzzles` | Personalized, daily, and themed puzzles |
 | IndexedDB `puzzle_progress` | SM-2-lite scheduling and solve counts |
 | `localStorage` | Settings, usernames/sync timestamps, active player, optional Lichess tokens |
+| Render disk `/var/data/reviews` | Allow-listed completed shared reviews, keyed by a SHA-256 filename derived from the full review key |
 
 **Settings → Download my data** exports all IndexedDB records (including weakness evidence) and settings except access tokens. **Choose JSON** merges a Postmortem backup by record ID and restores the local username/sync index. **Clear all local data** removes the workspace after confirmation.
 
@@ -100,14 +117,19 @@ A service worker caches the app shell and pinned engine assets after the first s
 ```text
 index.html                 app shell and responsive/print styles
 postmortem.html            generated self-contained shareable/raw HTML build
-app.js                     UI, API clients, IndexedDB, Stockfish worker client
+app.js                     UI, API clients, IndexedDB, Stockfish worker client, shared-review reuse
 core.js                    pure parsing, scoring, reports, puzzles, PGN helpers
+review.js                  canonical review identity, payload allow-list, safe adaptation
+server.js                  Render/static HTTP server and persistent review API
+render.yaml                Render web service and persistent-disk blueprint
 board-assets.js            generated data-URL board and piece assets
 assets/                    local wooden textures, Merida SVGs, and attribution
 scripts/build-standalone.py optional reproducible standalone builder
-sw.js                      offline app-shell cache
+sw.js                      offline app-shell cache (never caches review API responses)
 vendor/                    pinned chess.js, Stockfish WASM, and licenses
-tests/core.test.js         offline unit tests
+tests/core.test.js         offline parsing/scoring/report/puzzle tests
+tests/review.test.js       identity, privacy, and reuse regression tests
+tests/server.test.js       HTTP API and restart-persistence tests
 docs/ARCHITECTURE.md       data flow and analysis algorithm
 docs/API_NOTES.md          endpoints, pagination, errors, and quirks
 data/README.md            puzzle-source policy
@@ -117,6 +139,8 @@ data/README.md            puzzle-source policy
 
 - [ ] Enter a real Lichess username with games. The profile validates and games appear with their real opponents, dates, results, and PGNs.
 - [ ] Reload. The same games remain in IndexedDB and are not duplicated.
+- [ ] Import the same real game for a second username. Both player libraries retain their own record; the completed review reopens without another Stockfish run.
+- [ ] On Render, publish a review, restart the service with the same disk, and verify a fresh browser/device can look it up. Confirm PGNs, usernames, clocks, reports, and tokens are absent from the stored payload.
 - [ ] Enter an invalid username. A specific 404/network error appears; no game is created.
 - [ ] Analyze a short game. The browser's Network panel shows the local Stockfish JS/WASM files, and Review shows engine-produced evals and principal variations.
 - [ ] Stop an analysis. Its status becomes paused/partial and it is excluded from reports until resumed and completed.
@@ -138,6 +162,9 @@ data/README.md            puzzle-source policy
 - Weakness groups below 10 occurrences or 15 games are labelled early signals. The default threshold is 3 for usable small-library feedback, not statistical proof.
 - The optional Leela/LC0 backend is **not included**. The UI never labels an analysis as Leela.
 - The themed puzzle source is the live public Lichess API rather than a bundled 100-puzzle dataset, avoiding unverified or license-unclear entries.
+
+- Cross-device review reuse requires the Render service (or another HTTPS-compatible deployment of `server.js`) and a persistent disk. Static hosting and `file://` still provide local analysis, backups, and same-device reuse, but cannot discover another device's review without a configured service.
+- Published reviews are public by game key. There is no account system or per-user deletion API; do not publish a game you do not want others to query.
 
 ## Pinned dependencies and licenses
 

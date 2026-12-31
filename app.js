@@ -8,6 +8,9 @@ import {
   buildReport, reportMarkdown, annotatePgn, generatePuzzles,
   schedulePuzzle, parseLichessPuzzlePayload, downloadText, reviewEvalAtPly, normalizeReviewArrows,
 } from './core.js';
+import {
+  reviewKeyForGame, reviewRecordForAnalysis, adaptReviewForGame, isCompleteAnalysis,
+} from './review.js';
 
 const DB_NAME = 'postmortem';
 const DB_VERSION = 2;
@@ -30,6 +33,8 @@ const state = {
   review: null, puzzle: null, dailyPuzzle: null, themedPuzzle: null, dailyLoading: false, themedLoading: false,
   jobs: new Map(), analysisJobs: new Map(), engine: null, engineTest: null,
   generatedPuzzlesLoading: false, storageEstimate: null, importBusy: false,
+  sharedReviewStatus: { state: 'idle', message: 'Completed reviews can be shared with the Render service.' },
+  sharedReviewLoads: new Map(),
 };
 
 let dbPromise;
@@ -535,6 +540,35 @@ function jobProgress(job, patch) {
   updateJobUI(job);
 }
 
+function gameDedupKey(game) {
+  if (game.source === 'lichess' && game.sourceId) return `lichess:${game.sourceId}`;
+  if (game.source === 'chesscom') return game.url ? `chesscom:${game.url}` : `chesscom-content:${reviewKeyForGame(game)}`;
+  return game.id;
+}
+
+/** Keep one library record per player without losing the other player's copy. */
+async function prepareGamesForPlayer(games, player) {
+  const stored = await dbAll('games');
+  const playerKeys = new Set(stored.filter((game) => game.playerId === player.id).map(gameDedupKey));
+  const ids = new Set(stored.map((game) => game.id));
+  const prepared = [];
+  for (const original of games) {
+    const game = { ...original, playerId: player.id, username: player.username };
+    const dedupKey = gameDedupKey(game);
+    if (playerKeys.has(dedupKey)) continue;
+    if (ids.has(game.id)) {
+      const base = `${game.id}:${player.id}`;
+      let suffix = 2;
+      game.id = base;
+      while (ids.has(game.id)) game.id = `${base}:${suffix++}`;
+    }
+    prepared.push(game);
+    playerKeys.add(dedupKey);
+    ids.add(game.id);
+  }
+  return prepared;
+}
+
 async function syncPlayer(player, { initial = false } = {}) {
   if (!player || state.jobs.has(player.id)) return;
   const job = makeSyncJob(player);
@@ -544,7 +578,7 @@ async function syncPlayer(player, { initial = false } = {}) {
   const errors = [];
   try {
     const existing = (await dbAll('games')).filter((game) => game.playerId === player.id);
-    const existingIds = new Set(existing.map((game) => game.id));
+    const existingIds = new Set(existing.map(gameDedupKey));
     if (player.source === 'chesscom') newGames = await syncChessCom(player, job, existingIds, initial);
     else if (player.source === 'lichess') newGames = await syncLichess(player, job, existing, initial);
     else throw new Error('This player was imported from PGN and does not have an online sync source.');
@@ -555,6 +589,7 @@ async function syncPlayer(player, { initial = false } = {}) {
     state.players = state.players.map((item) => item.id === player.id ? player : item);
     savePlayerMetadata(state.players);
     await refreshGamesFromDb();
+    ensureSharedAnalyses(playerGames(player), { notify: false }).catch(() => {});
     if (job.parseErrors?.length) toast(`Sync skipped ${job.parseErrors.length} unreadable game record${job.parseErrors.length === 1 ? '' : 's'}: ${job.parseErrors[0]}`, 'error', 12000);
     if (job.capped) toast('The configured fetch cap was reached. Use “Fetch more” in Games to request older history.', 'info', 10000);
     if (!allStored.length && !newGames) toast('No public games were found for this player. The profile is connected; import a PGN or try again later.', 'info', 10000);
@@ -598,15 +633,19 @@ async function syncChessCom(player, job, existingIds, initial = false) {
     for (const raw of data.games || []) {
       try {
         const game = normalizeChessComGame(raw, player.username);
-        monthIds.push(game.id);
-        if (!existingIds.has(game.id)) normalized.push(game);
+        const dedupKey = gameDedupKey(game);
+        monthIds.push(dedupKey);
+        if (!existingIds.has(dedupKey)) normalized.push(game);
       } catch (error) { parseErrors.push(error.message); }
     }
     const monthWasAlreadyStored = monthIds.length > 0 && monthIds.every((id) => existingIds.has(id));
     if (normalized.length) {
-      await dbPutMany('games', normalized);
-      normalized.forEach((game) => existingIds.add(game.id));
-      newGames += normalized.length;
+      const prepared = await prepareGamesForPlayer(normalized, player);
+      if (prepared.length) {
+        await dbPutMany('games', prepared);
+        prepared.forEach((game) => existingIds.add(gameDedupKey(game)));
+        newGames += prepared.length;
+      }
     }
     job.done = index + 1; job.unit = 'months';
     job.description = `${newGames} new games so far · ${archive.year}-${String(archive.month).padStart(2, '0')}`;
@@ -644,7 +683,7 @@ async function syncLichess(player, job, existing, initial) {
   let newGames = 0;
   let pages = 0;
   const maxPages = since ? Math.ceil(maxGames / pageSize) : Math.ceil((maxGames + (initial ? existing.length : 0)) / pageSize);
-  const knownIds = new Set(existing.map((game) => game.id));
+  const knownIds = new Set(existing.map(gameDedupKey));
   const parseErrors = [];
   while (pages < maxPages && newGames < maxGames) {
     if (job.cancelled) throw new Error('Sync cancelled by you. Stored games were kept.');
@@ -661,13 +700,16 @@ async function syncLichess(player, job, existing, initial) {
     for (const raw of rawGames) {
       try {
         const game = normalizeLichessGame(raw, player.username);
-        if (!knownIds.has(game.id)) normalized.push(game);
+        if (!knownIds.has(gameDedupKey(game))) normalized.push(game);
       } catch (error) { parseErrors.push(error.message); }
     }
     if (normalized.length) {
-      await dbPutMany('games', normalized);
-      normalized.forEach((game) => knownIds.add(game.id));
-      newGames += normalized.length;
+      const prepared = await prepareGamesForPlayer(normalized, player);
+      if (prepared.length) {
+        await dbPutMany('games', prepared);
+        prepared.forEach((game) => knownIds.add(gameDedupKey(game)));
+        newGames += prepared.length;
+      }
     }
     pages++; job.done = pages; jobProgress(job, { description: `${newGames} new games so far · page ${pages}` });
     await refreshGamesFromDb();
@@ -686,6 +728,243 @@ async function syncLichess(player, job, existing, initial) {
 
 async function refreshGamesFromDb() {
   state.games = await dbAll('games');
+  await linkLocalReviews();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared completed reviews (optional Render service)                         */
+/* -------------------------------------------------------------------------- */
+
+let reviewRequestChain = Promise.resolve();
+let localReviewLinkPromise = null;
+
+function reviewServiceTarget(path) {
+  const configured = String(state.settings.reviewServiceUrl || '').trim();
+  if (configured) {
+    try {
+      const url = new URL(configured);
+      if (url.protocol !== 'https:') throw new Error('Use an https:// Render service URL.');
+      return `${url.href.replace(/\/+$/, '')}${path}`;
+    } catch (error) {
+      throw new Error(`The shared review service URL is invalid: ${error.message}`);
+    }
+  }
+  if (location.protocol === 'file:') {
+    throw new Error('Standalone file mode cannot use a relative API. Host the app on Render or enter its https:// service URL in Settings.');
+  }
+  // The Render web service serves both this app and /api on one origin.
+  return path;
+}
+
+function reviewErrorMessage(error) {
+  if (error?.status === 404) return 'The shared review service was not found. Check the Render URL in Settings.';
+  if (error?.status === 429) return 'The shared review service is rate-limited. Wait a moment and retry.';
+  if (error?.status >= 500) return `The shared review service failed (${error.status}). Your local analysis is still saved.`;
+  if (error?.name === 'AbortError') return 'The shared review request was cancelled or timed out. Your local analysis is still saved.';
+  return error?.message || 'The shared review service could not be reached.';
+}
+
+function reviewRequest(path, { method = 'POST', body, signal } = {}) {
+  if (state.settings.shareReviews === false) return Promise.reject(new Error('Shared reviews are turned off in Settings.'));
+  let url;
+  let encodedBody;
+  try {
+    url = reviewServiceTarget(path);
+    encodedBody = body === undefined ? undefined : JSON.stringify(body);
+  } catch (error) { return Promise.reject(error); }
+  const run = async () => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        if (navigator.onLine === false) throw new Error('You are offline. Saved reviews remain available on this device.');
+        // A small gap plus a serialized queue keeps review traffic polite.
+        await delay(120, signal);
+        const response = await fetch(url, {
+          method,
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: encodedBody,
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        let data = null;
+        try { data = await response.json(); } catch { /* handled below */ }
+        if (!response.ok) {
+          const error = new Error(data?.error?.message || `The shared review service returned ${response.status}.`);
+          error.status = response.status;
+          error.retryAfter = response.headers.get('Retry-After');
+          throw error;
+        }
+        if (!data || typeof data !== 'object') throw new Error('The shared review service returned invalid JSON.');
+        return data;
+      } catch (error) {
+        lastError = error;
+        const retryable = error?.status === 429 || [502, 503, 504].includes(error?.status) || (!error?.status && error?.name !== 'AbortError');
+        if (retryable && attempt < 2) {
+          const retryAfter = Number(error?.retryAfter);
+          const wait = Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1000 : 500 * (2 ** attempt);
+          await delay(wait, signal);
+          continue;
+        }
+        if (signal?.aborted || error?.name === 'AbortError') throw new DOMException('Shared review request cancelled or timed out', 'AbortError');
+        if (!error?.status) throw new Error(`Could not reach the shared review service. ${error?.message || ''}`.trim());
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      }
+    }
+    throw lastError || new Error('The shared review request failed.');
+  };
+  const result = reviewRequestChain.then(run, run);
+  reviewRequestChain = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+/** Migrate old analyses and create local aliases for the same chess main line. */
+function linkLocalReviews() {
+  if (localReviewLinkPromise) return localReviewLinkPromise;
+  localReviewLinkPromise = (async () => {
+    const gamesById = new Map(state.games.map((game) => [game.id, game]));
+    for (const analysis of Object.values(state.analyses)) {
+      const game = gamesById.get(analysis.gameId);
+      if (!game || analysis.reviewKey) continue;
+      analysis.reviewKey = reviewKeyForGame(game);
+      try { await dbPut('analyses', analysis); }
+      catch (error) { toast(`Could not save review identity: ${error.message}`, 'error', 10000); }
+    }
+    const sources = new Map();
+    for (const analysis of Object.values(state.analyses)) {
+      if (!isCompleteAnalysis(analysis) || !analysis.reviewKey || sources.has(analysis.reviewKey)) continue;
+      sources.set(analysis.reviewKey, analysis);
+    }
+    for (const game of state.games) {
+      const key = reviewKeyForGame(game);
+      const current = state.analyses[game.id];
+      if (isCompleteAnalysis(current) && current.reviewKey === key) continue;
+      const source = sources.get(key);
+      if (!source) continue;
+      const adapted = adaptReviewForGame({ key, review: source }, game, { reuseSource: 'local' });
+      if (!adapted) continue;
+      state.analyses[game.id] = adapted;
+      try { await dbPut('analyses', adapted); }
+      catch (error) { toast(`Could not save the reused review: ${error.message}`, 'error', 10000); }
+    }
+  })().finally(() => { localReviewLinkPromise = null; });
+  return localReviewLinkPromise;
+}
+
+/**
+ * Fetch missing completed reviews in bounded batches. The per-game promises
+ * prevent Analyze from starting Stockfish while another caller is still looking
+ * up the same game's shared copy.
+ */
+/** The public API accepts bounded batches; split large library imports honestly. */
+async function lookupSharedReviews(items, signal) {
+  const found = [];
+  for (let start = 0; start < items.length; start += 500) {
+    const chunk = items.slice(start, start + 500);
+    const data = await reviewRequest('/api/reviews/lookup', { body: { keys: chunk.map((item) => item.key) }, signal });
+    if (!Array.isArray(data.reviews)) throw new Error('The shared review service returned an invalid lookup response.');
+    found.push(...data.reviews);
+  }
+  return found;
+}
+
+async function ensureSharedAnalyses(games, { notify = false } = {}) {
+  if (state.settings.shareReviews === false || navigator.onLine === false) return [];
+  await linkLocalReviews();
+  const unique = [...new Map((Array.isArray(games) ? games : []).filter(Boolean).map((game) => [game.id, game])).values()];
+  const candidates = unique.filter((game) => !isCompleteAnalysis(analysisFor(game.id)));
+  if (!candidates.length) return [];
+  const pending = candidates.filter((game) => !state.sharedReviewLoads.has(game.id));
+  let batch = null;
+  if (pending.length) {
+    const items = pending.map((game) => ({ game, key: reviewKeyForGame(game) }));
+    batch = (async () => {
+      try {
+        const reviews = await lookupSharedReviews(items);
+        const byKey = new Map(reviews.filter((record) => record && typeof record.key === 'string').map((record) => [record.key, record]));
+        const saved = [];
+        for (const item of items) {
+          const record = byKey.get(item.key);
+          if (!record) continue;
+          const adapted = adaptReviewForGame(record, item.game);
+          if (!adapted) continue;
+          adapted.reuseSource = 'shared';
+          state.analyses[item.game.id] = adapted;
+          await dbPut('analyses', adapted);
+          saved.push(item.game.id);
+        }
+        state.sharedReviewStatus = saved.length
+          ? { state: 'success', message: `${saved.length} shared review${saved.length === 1 ? '' : 's'} loaded from the Render service.` }
+          : { state: 'idle', message: 'No saved shared copy was found for the requested games.' };
+        if (saved.length) render();
+        return { saved, error: null };
+      } catch (error) {
+        const message = reviewErrorMessage(error);
+        state.sharedReviewStatus = { state: 'error', message };
+        return { saved: [], error: new Error(message) };
+      }
+    })().finally(() => {
+      for (const game of pending) if (state.sharedReviewLoads.get(game.id) === batch) state.sharedReviewLoads.delete(game.id);
+    });
+    for (const game of pending) state.sharedReviewLoads.set(game.id, batch);
+  }
+  const results = await Promise.all(candidates.map((game) => state.sharedReviewLoads.get(game.id) || Promise.resolve({ saved: [], error: null })));
+  const saved = results.flatMap((result) => result.saved || []);
+  const firstError = results.find((result) => result.error)?.error;
+  if (notify) {
+    const current = state.review && candidates.find((game) => game.id === state.review.gameId);
+    if (current) {
+      if (isCompleteAnalysis(analysisFor(current.id))) state.review.message = 'Saved review loaded; Stockfish was not run for this import.';
+      else if (firstError) state.review.message = firstError.message;
+      else state.review.message = 'No saved shared review was found. You can run Stockfish on this game.';
+    }
+    if (firstError) toast(firstError.message, 'error', 10000);
+    render();
+  }
+  return saved;
+}
+
+async function publishSharedReview(game, analysis) {
+  if (state.settings.shareReviews === false) return { ok: false, reason: 'disabled' };
+  const payload = reviewRecordForAnalysis(game, analysis);
+  if (!payload) return { ok: false, reason: 'incomplete' };
+  try {
+    await reviewRequest('/api/reviews', { method: 'PUT', body: payload });
+    state.sharedReviewStatus = { state: 'success', message: 'Completed review published to the Render service.' };
+    return { ok: true };
+  } catch (error) {
+    const message = reviewErrorMessage(error);
+    state.sharedReviewStatus = { state: 'error', message };
+    return { ok: false, error: new Error(message) };
+  }
+}
+
+async function publishSavedReviews({ notify = true } = {}) {
+  const unique = new Map();
+  for (const game of state.games) {
+    const analysis = analysisFor(game.id);
+    if (!isCompleteAnalysis(analysis)) continue;
+    const key = reviewKeyForGame(game);
+    if (!unique.has(key)) unique.set(key, { game, analysis });
+  }
+  let published = 0; let failed = 0;
+  for (const { game, analysis } of unique.values()) {
+    const result = await publishSharedReview(game, analysis);
+    if (result.ok) published++; else failed++;
+  }
+  if (notify) {
+    if (!unique.size) toast('There are no complete saved reviews to publish yet.', 'info');
+    else if (failed) toast(`${published} review${published === 1 ? '' : 's'} published; ${failed} could not be shared. Local copies are unchanged.`, 'error', 12000);
+    else toast(`${published} completed review${published === 1 ? '' : 's'} published to the shared service.`, 'success');
+  }
+  render();
+  return { published, failed, total: unique.size };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -830,17 +1109,38 @@ function clockFromMove(move) {
   return null;
 }
 
-async function analyzeGame(game, { resume = false, quiet = false } = {}) {
+async function analyzeGame(game, { resume = false, quiet = false, force = false } = {}) {
   if (!game || state.analysisJobs.has(game.id)) return;
   const running = [...state.analysisJobs.values()].find((job) => !job.cancelled);
   if (running) { toast('Another game is already being analyzed. Stop and save it first, or wait for it to finish.', 'info'); return; }
-  const engine = engineInstance();
   const existing = state.analyses[game.id] || await dbGet('analyses', game.id);
+  const reviewKey = reviewKeyForGame(game);
+  if (!force && isCompleteAnalysis(existing) && (!existing.reviewKey || existing.reviewKey === reviewKey)) {
+    if (!existing.reviewKey) {
+      existing.reviewKey = reviewKey;
+      state.analyses[game.id] = existing;
+      await dbPut('analyses', existing).catch((error) => toast(`Could not save review identity: ${error.message}`, 'error'));
+    }
+    if (!quiet) toast('Saved review opened; Stockfish was not run.', 'success');
+    render();
+    return;
+  }
+  if (!force) {
+    await ensureSharedAnalyses([game], { notify: !quiet });
+    const reused = state.analyses[game.id];
+    if (isCompleteAnalysis(reused) && reused.reviewKey === reviewKey) {
+      if (!quiet) toast('Saved review opened; Stockfish was not run.', 'success');
+      render();
+      return;
+    }
+  }
+  const engine = engineInstance();
   const canResume = resume && existing && ['paused', 'analyzing'].includes(existing.status) && [ENGINE_NAME, 'Stockfish 19 · lite WASM'].includes(existing.engine) && existing.depth === Number(state.settings.depth);
   const analysis = canResume ? existing : {
-    gameId: game.id, playerId: game.playerId, engine: ENGINE_NAME, depth: Number(state.settings.depth),
+    gameId: game.id, playerId: game.playerId, reviewKey, engine: ENGINE_NAME, depth: Number(state.settings.depth),
     status: 'analyzing', startedAt: new Date().toISOString(), moves: [], evals: [], error: null,
   };
+  analysis.reviewKey ||= reviewKey;
   if (!canResume) engine.reset();
   else engine.reset();
   const job = { type: 'analysis', gameId: game.id, playerId: game.playerId, cancelled: false, done: 0, total: (game.moves?.length || 0) + 1, unit: 'positions', description: 'Loading Stockfish…', startedAt: Date.now() };
@@ -903,6 +1203,8 @@ async function analyzeGame(game, { resume = false, quiet = false } = {}) {
     await dbPut('analyses', analysis);
     if (!quiet) toast(`Analysis complete: ${game.opponent} · ${records.length} plies analyzed by ${ENGINE_NAME}.`, 'success');
     render();
+    const publishResult = await publishSharedReview(game, analysis);
+    if (!quiet && publishResult.error) toast(`Analysis is saved on this device, but sharing failed: ${publishResult.error.message}`, 'error', 12000);
   } catch (error) {
     const cancelled = error.name === 'AbortError' || job.cancelled;
     analysis.status = cancelled ? 'paused' : 'error'; analysis.error = cancelled ? 'Analysis paused. Resume when you are ready.' : error.message;
@@ -918,6 +1220,7 @@ async function analyzeGame(game, { resume = false, quiet = false } = {}) {
 
 async function analyzeRecent() {
   const player = activePlayer(); if (!player) return;
+  await ensureSharedAnalyses(playerGames(player), { notify: false });
   const candidates = sortedGames(playerGames(player)).filter((game) => { const analysis = analysisFor(game.id); return !analysis?.moves?.length || ['error', 'paused', 'analyzing'].includes(analysis.status); });
   if (!candidates.length) { toast('Every imported game already has an analysis. Re-analyze from Review if you want a deeper search.', 'info'); return; }
   const selected = candidates.slice(0, 5);
@@ -1137,6 +1440,12 @@ function openReview(gameId, moveIndex = null) {
     showArrows: true, drawArrows: false, drawStart: null, message: '',
   };
   state.tab = 'review'; history.replaceState(null, '', '#review'); render();
+  ensureSharedAnalyses([game], { notify: true }).catch((error) => {
+    const message = reviewErrorMessage(error);
+    state.sharedReviewStatus = { state: 'error', message };
+    if (state.review?.gameId === game.id) state.review.message = message;
+    render();
+  });
 }
 
 function moveCommentary(move) {
@@ -1182,10 +1491,10 @@ function renderReview() {
   const customArrows = !tryMode ? customArrowsFor(game, ply) : [];
   const analysisRunning = state.analysisJobs.has(game.id);
   const actions = `<button class="btn btn-secondary" data-action="toggle-arrows" aria-pressed="${state.review.showArrows}">${state.review.showArrows ? 'Hide' : 'Show'} best move arrow</button><button class="btn btn-primary" data-action="analyze-game" data-game-id="${attr(game.id)}" ${analysisRunning ? 'disabled' : ''}>${analysisRunning ? 'Analysis running…' : analysis?.status === 'complete' ? 'Re-analyze' : ['paused', 'analyzing'].includes(analysis?.status) ? 'Resume analysis' : 'Analyze with Stockfish'}</button>`;
-  return `${pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions)}${renderAnalysisJobs(game.playerId)}
+  return `${pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions)}${renderAnalysisJobs(game.playerId)}${analysis?.reuseSource ? `<div class="form-success" style="margin-bottom:16px">Saved review reused from ${analysis.reuseSource === 'shared' ? 'the shared Render service' : 'this device'}; no new Stockfish analysis was run for this import.</div>` : ''}
     <div class="review-layout"><section class="card review-board-card"><div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows, arrowDrawMode: state.review.drawArrows, drawStart: state.review.drawStart })}</div><div class="board-caption"><span>${state.review.drawArrows ? (state.review.drawStart ? `Draw mode: choose the destination for ${state.review.drawStart}` : 'Draw mode: choose the starting square') : 'Click a square to inspect legal moves'}</span><span>${state.review.tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div><div class="review-navigation" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div><div class="eval-bar-wrap"><span class="tiny muted">White</span><div class="eval-bar"><div class="eval-bar-white" style="width:${whiteWin}%"></div><div class="eval-bar-black"></div></div><span class="eval-number">${whiteCp == null ? '—' : formatCp(whiteCp)}</span><span class="tiny muted">Black</span></div>${state.review.tryBusy ? '<div class="form-note" style="margin-top:13px">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note" style="margin-top:13px;color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}<div class="row" style="margin-top:15px;flex-wrap:wrap"><button class="btn ${state.review.tryMode ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-try" ${state.review.tryBusy ? 'disabled' : ''}>${icon('play')} ${state.review.tryMode ? 'Exit try-it mode' : 'Try a move'}</button><button class="btn ${state.review.drawArrows ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-draw-arrows" aria-pressed="${state.review.drawArrows}" ${state.review.tryBusy ? 'disabled' : ''}>${state.review.drawArrows ? 'Done drawing' : 'Draw yellow arrows'}</button><button class="btn btn-ghost btn-small" data-action="clear-custom-arrows" ${customArrows.length ? '' : 'disabled'}>Clear yellow</button><button class="btn btn-ghost btn-small" data-action="reset-review">Reset position</button><button class="btn btn-ghost btn-small" data-action="export-pgn" data-game-id="${attr(game.id)}">${icon('download')} Annotated PGN</button>${game.url ? `<a class="btn btn-ghost btn-small" href="${attr(safeUrl(game.url))}" target="_blank" rel="noreferrer">Original game ${icon('external')}</a>` : ''}</div></section>
     <aside class="review-side"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Moves</h2><p class="card-subtitle">Select any ply to jump</p></div><span class="pill">${game.moves?.length || 0} plies</span></div>${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Key moments</h2><p class="card-subtitle">Mistakes, blunders, missed wins</p></div></div>${keyMoments.length ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>` : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine line</h2><p class="card-subtitle">${analysis ? escapeHtml(analysis.engine) : 'No analysis yet'}</p></div>${analysis ? `<span class="pill pill-green">depth ${analysis.depth}</span>` : ''}</div>${engineMove ? `<div class="engine-line">${engineMove.bestSan ? `<span>Best:</span> ${escapeHtml(engineMove.bestSan)}<br>` : ''}${engineMove.bestLine?.length ? `<span>Line:</span> ${escapeHtml(engineMove.bestLine.join(' '))}` : '<span>No principal variation returned for this position.</span>'}</div>` : emptyState('engine', 'Engine line unavailable', 'Analyze this game to populate best moves and principal variations.')}</div></aside></div>
-    ${analysis?.moves?.length ? `<div class="card card-pad" style="margin-top:18px"><div class="card-head"><div><h2 class="card-title">Evaluation graph</h2><p class="card-subtitle">Win percentage from the player’s perspective · click a point to jump</p></div><span class="pill">${analysis.engine}</span></div>${evalGraph(analysis, game)}</div>` : ''}`;
+    ${analysis?.moves?.length ? `<div class="card card-pad" style="margin-top:18px"><div class="card-head"><div><h2 class="card-title">Evaluation graph</h2><p class="card-subtitle">Win percentage from the player’s perspective · click a point to jump</p></div><span class="pill">${escapeHtml(analysis.engine)}</span></div>${evalGraph(analysis, game)}</div>` : ''}`;
 }
 
 function renderMoveList(game, analysis, currentPly) {
@@ -1603,10 +1912,11 @@ function renderSettings() {
   const token = player ? tokenFor(player) : '';
   return `${pageHead('Local workspace', 'Settings', 'Tune fetching and analysis, manage private tokens, and take your data with you.')}${playerBanner(player)}<div class="settings-layout"><div class="stack"><section class="card settings-section"><h2>Engine & analysis</h2><p>Stockfish runs locally in a Web Worker. Deeper searches take longer but can change classifications.</p><div class="setting-row"><div><label for="setting-depth">Search depth</label><p>Quick ≈ 8, standard ≈ 12, deep ≈ 18. The selected depth is recorded with every analysis.</p></div><div class="setting-control"><select class="select" id="setting-depth" data-setting="depth"><option value="8" ${Number(state.settings.depth) === 8 ? 'selected' : ''}>Quick · depth 8</option><option value="10" ${Number(state.settings.depth) === 10 ? 'selected' : ''}>Standard · depth 10</option><option value="12" ${Number(state.settings.depth) === 12 ? 'selected' : ''}>Standard · depth 12</option><option value="18" ${Number(state.settings.depth) === 18 ? 'selected' : ''}>Deep · depth 18</option><option value="25" ${Number(state.settings.depth) === 25 ? 'selected' : ''}>Very deep · depth 25</option></select></div></div><div class="setting-row"><div><label>Engine provider</label><p>${escapeHtml(ENGINE_NAME)} · single-threaded WASM, no backend required. Leela is not claimed or simulated.</p></div><button class="btn btn-secondary btn-small" data-action="test-engine">Test engine</button></div>${state.engineTest ? `<div class="${state.engineTest.error ? 'form-error' : 'form-success'}">${escapeHtml(state.engineTest.message)}</div>` : ''}</section>
     <section class="card settings-section"><h2>Fetching & evidence</h2><p>Limits protect the public APIs and your device. “Fetch more” raises the cap for the next sync.</p><div class="setting-row"><div><label for="setting-max-games">Maximum games per Lichess sync</label><p>Default 500. Chess.com uses the separate month cap below.</p></div><div class="setting-control"><input class="input" id="setting-max-games" type="number" min="1" max="5000" data-setting="maxGames" value="${state.settings.maxGames}"></div></div><div class="setting-row"><div><label for="setting-max-months">Chess.com months per sync</label><p>Newest archives are fetched first and requests are throttled to about one per second.</p></div><div class="setting-control"><input class="input" id="setting-max-months" type="number" min="1" max="120" data-setting="maxMonths" value="${state.settings.maxMonths}"></div></div><div class="setting-row"><div><label for="setting-threshold">Weakness evidence threshold</label><p>Minimum occurrences in a group. Lower values produce early signals, not statistical proof.</p></div><div class="setting-control"><select class="select" id="setting-threshold" data-setting="weaknessThreshold"><option value="1" ${Number(state.settings.weaknessThreshold) === 1 ? 'selected' : ''}>1 · exploratory</option><option value="3" ${Number(state.settings.weaknessThreshold) === 3 ? 'selected' : ''}>3 · early signal</option><option value="5" ${Number(state.settings.weaknessThreshold) === 5 ? 'selected' : ''}>5 · stronger</option><option value="10" ${Number(state.settings.weaknessThreshold) === 10 ? 'selected' : ''}>10 · conservative</option></select></div></div></section>
-    <section class="card settings-section"><h2>Appearance & privacy</h2><p>No accounts, analytics, advertising, or server-side game database.</p><div class="setting-row"><div><label>Color theme</label><p>Dark is the default chess-terminal view; light is available for daytime review.</p></div><div class="setting-control"><select class="select" data-setting="theme"><option value="dark" ${state.settings.theme === 'dark' ? 'selected' : ''}>Dark</option><option value="light" ${state.settings.theme === 'light' ? 'selected' : ''}>Light</option></select></div></div><div class="setting-row"><div><label for="setting-sounds">Review sounds</label><p>Optional generated move, capture, check, and yellow-arrow sounds. No audio files or network requests are used.</p></div><div class="setting-control"><select class="select" id="setting-sounds" data-setting="sounds"><option value="true" ${state.settings.sounds !== false ? 'selected' : ''}>On</option><option value="false" ${state.settings.sounds === false ? 'selected' : ''}>Off</option></select></div></div><div class="setting-row"><div><label>Lichess personal access token</label><p>${player?.source === 'lichess' ? token ? 'A token is saved in localStorage for this player only. It is never included in data exports.' : 'No token saved. Public games do not require one.' : 'Connect a Lichess player to add an optional token.'}</p></div>${player?.source === 'lichess' ? `<div class="row"><button class="btn btn-secondary btn-small" data-action="edit-token">${token ? 'Replace' : 'Add'} token</button>${token ? `<button class="btn btn-ghost btn-small" data-action="clear-token">Clear</button>` : ''}</div>` : '<span class="pill">Not applicable</span>'}</div></section>
+    <section class="card settings-section"><h2>Shared completed reviews</h2><p>Completed engine reviews can be reused by another person or device when they import the same position and moves. Only engine evaluations and move classifications are sent; PGNs, usernames, ratings, clocks, reports, puzzles, and tokens are not sent. Shared reviews are publicly queryable by their game key.</p><div class="setting-row"><div><label for="setting-share-reviews">Share completed reviews</label><p>New completed analyses are published automatically. Turn this off to keep review sharing entirely on this device.</p></div><div class="setting-control"><select class="select" id="setting-share-reviews" data-setting="shareReviews"><option value="true" ${state.settings.shareReviews !== false ? 'selected' : ''}>On</option><option value="false" ${state.settings.shareReviews === false ? 'selected' : ''}>Off</option></select></div></div><div class="setting-row"><div><label for="setting-review-service-url">Render service URL</label><p>Leave blank when this app and the API are hosted together on Render. For GitHub Pages or standalone HTML, enter the service’s https:// URL.</p></div><div class="setting-control"><input class="input" id="setting-review-service-url" type="url" data-setting="reviewServiceUrl" value="${attr(state.settings.reviewServiceUrl || '')}" placeholder="https://your-app.onrender.com"></div></div><div class="${state.sharedReviewStatus.state === 'error' ? 'form-error' : 'form-note'}" data-review-service-status>${escapeHtml(state.sharedReviewStatus.message)}</div><button class="btn btn-secondary btn-small" data-action="publish-reviews">Publish saved reviews</button></section>
+    <section class="card settings-section"><h2>Appearance & privacy</h2><p>No accounts, analytics, advertising, or server-side game/PGN database. Completed engine reviews may be shared publicly as described above.</p><div class="setting-row"><div><label>Color theme</label><p>Dark is the default chess-terminal view; light is available for daytime review.</p></div><div class="setting-control"><select class="select" data-setting="theme"><option value="dark" ${state.settings.theme === 'dark' ? 'selected' : ''}>Dark</option><option value="light" ${state.settings.theme === 'light' ? 'selected' : ''}>Light</option></select></div></div><div class="setting-row"><div><label for="setting-sounds">Review sounds</label><p>Optional generated move, capture, check, and yellow-arrow sounds. No audio files or network requests are used.</p></div><div class="setting-control"><select class="select" id="setting-sounds" data-setting="sounds"><option value="true" ${state.settings.sounds !== false ? 'selected' : ''}>On</option><option value="false" ${state.settings.sounds === false ? 'selected' : ''}>Off</option></select></div></div><div class="setting-row"><div><label>Lichess personal access token</label><p>${player?.source === 'lichess' ? token ? 'A token is saved in localStorage for this player only. It is never included in data exports.' : 'No token saved. Public games do not require one.' : 'Connect a Lichess player to add an optional token.'}</p></div>${player?.source === 'lichess' ? `<div class="row"><button class="btn btn-secondary btn-small" data-action="edit-token">${token ? 'Replace' : 'Add'} token</button>${token ? `<button class="btn btn-ghost btn-small" data-action="clear-token">Clear</button>` : ''}</div>` : '<span class="pill">Not applicable</span>'}</div></section>
     <section class="card settings-section"><h2>Your data</h2><p>IndexedDB stores players, games, analyses, reports, weakness evidence, puzzles, and scheduling. Export includes all of them except access tokens.</p><div class="setting-row"><div><label>Storage estimate</label><p data-storage-estimate>${state.storageEstimate ? `${(state.storageEstimate.usage / 1024 / 1024).toFixed(1)} MB used · ${(state.storageEstimate.quota / 1024 / 1024 / 1024).toFixed(1)} GB quota` : 'Requesting the browser’s storage estimate…'}</p></div><button class="btn btn-secondary btn-small" data-action="export-data">${icon('download')} Download my data</button></div><div class="setting-row"><div><label>Import a Postmortem backup</label><p>Import merges records by ID and preserves your current token settings.</p></div><label class="btn btn-secondary btn-small" for="import-file">${icon('upload')} Choose JSON</label><input class="sr-only" id="import-file" type="file" accept="application/json,.json" data-action="import-file"></div></section>
-    <section class="card settings-section danger-zone"><h2>Clear local workspace</h2><p>Delete imported games, analyses, reports, puzzles, and settings from this browser. Download a backup first if you may want them later.</p><button class="btn btn-danger" data-action="confirm-clear">${icon('trash')} Clear all local data</button></section></div>
-    <aside class="stack"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Privacy, in plain language</h2></div>${icon('shield')}</div><p class="card-subtitle">The app calls Chess.com and Lichess APIs directly from your browser. It does not send your games to a Postmortem server. Stockfish and chess.js are pinned local assets.</p><div class="divider"></div><p class="form-note">A Lichess token, if you choose to add one, is stored only in this browser’s localStorage. It is excluded from backups. Exporting games does not make them public.</p></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Hosting notes</h2></div>${icon('info')}</div><p class="card-subtitle">The modular app needs a static HTTP host. <strong>postmortem.html</strong> is the standalone raw HTML file: it embeds the app, artwork, Stockfish worker, and WASM and can be opened directly in Chromium. A raw static file is just downloaded bytes; the browser parses and runs it.</p><div class="divider"></div><button class="btn btn-secondary btn-small" data-action="download-raw-html">${icon('download')} Download raw HTML</button><button class="btn btn-ghost btn-small" data-action="show-architecture">Architecture & API notes</button></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine status</h2></div><span class="status-dot ${state.engine ? 'green' : ''}"></span></div><p class="card-subtitle">${state.engine?.uciName ? escapeHtml(state.engine.uciName) : 'Not started yet. Test the engine or analyze a game to load it.'}</p></div></aside></div>`;
+    <section class="card settings-section danger-zone"><h2>Clear local workspace</h2><p>Delete imported games, analyses, reports, puzzles, and settings from this browser. Published completed reviews remain on the Render service. Download a backup first if you may want the local data later.</p><button class="btn btn-danger" data-action="confirm-clear">${icon('trash')} Clear all local data</button></section></div>
+    <aside class="stack"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Privacy, in plain language</h2></div>${icon('shield')}</div><p class="card-subtitle">The app calls Chess.com and Lichess APIs directly from your browser. Game records, PGNs, reports, and tokens stay on this device. If sharing is enabled, only completed engine review data is sent to the configured Render service. Stockfish and chess.js are pinned local assets.</p><div class="divider"></div><p class="form-note">A Lichess token, if you choose to add one, is stored only in this browser’s localStorage. It is excluded from backups. Exporting games does not make them public.</p></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Hosting notes</h2></div>${icon('info')}</div><p class="card-subtitle">The modular app needs HTTP. <strong>npm start</strong> or the Render service serves the app and review API together; static hosts remain supported with a configured service URL. <strong>postmortem.html</strong> is the standalone raw HTML file: it embeds the app, artwork, Stockfish worker, and WASM and can be opened directly in Chromium. A raw static file is just downloaded bytes; the browser parses and runs it.</p><div class="divider"></div><button class="btn btn-secondary btn-small" data-action="download-raw-html">${icon('download')} Download raw HTML</button><button class="btn btn-ghost btn-small" data-action="show-architecture">Architecture & API notes</button></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine status</h2></div><span class="status-dot ${state.engine ? 'green' : ''}"></span></div><p class="card-subtitle">${state.engine?.uciName ? escapeHtml(state.engine.uciName) : 'Not started yet. Test the engine or analyze a game to load it.'}</p></div></aside></div>`;
 }
 
 async function refreshStorageEstimate() {
@@ -1614,11 +1924,14 @@ async function refreshStorageEstimate() {
   try { state.storageEstimate = await navigator.storage.estimate(); const elements = $$('[data-storage-estimate]'); elements.forEach((element) => { element.textContent = `${(state.storageEstimate.usage / 1024 / 1024).toFixed(1)} MB used · ${(state.storageEstimate.quota / 1024 / 1024 / 1024).toFixed(1)} GB quota`; }); } catch { /* Storage estimates are optional. */ }
 }
 
-const BACKUP_SECRET_KEYS = new Set(['token', 'accesstoken', 'authorization', 'auth', 'password', 'secret']);
+const BACKUP_SECRET_KEYS = new Set(['token', 'accesstoken', 'authorization', 'auth', 'password', 'secret', 'apikey']);
 function stripBackupSecrets(value) {
   if (Array.isArray(value)) return value.map(stripBackupSecrets);
   if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !BACKUP_SECRET_KEYS.has(key.toLowerCase())).map(([key, item]) => [key, stripBackupSecrets(item)]));
+  return Object.fromEntries(Object.entries(value).filter(([key]) => {
+    const normalized = key.toLowerCase();
+    return !BACKUP_SECRET_KEYS.has(normalized) && !/(token|secret|password|credential|authorization)/.test(normalized);
+  }).map(([key, item]) => [key, stripBackupSecrets(item)]));
 }
 function validBackupRecord(store, value) {
   if (!value || typeof value !== 'object' || typeof value.id !== 'string' && typeof value.gameId !== 'string') return false;
@@ -1697,8 +2010,10 @@ async function importBackup(file) {
     // Validate everything before the first write, so a bad file cannot be half-imported.
     for (const [store, values] of prepared) await dbPutMany(store, values);
     const incomingSettings = clean.settings && typeof clean.settings === 'object' ? clean.settings : {};
-    const allowedSettings = ['depth', 'maxGames', 'maxMonths', 'theme', 'analyzeEveryMove', 'weaknessThreshold', 'sounds'];
+    const allowedSettings = ['depth', 'maxGames', 'maxMonths', 'theme', 'analyzeEveryMove', 'weaknessThreshold', 'sounds', 'shareReviews', 'reviewServiceUrl'];
     for (const key of allowedSettings) if (Object.hasOwn(incomingSettings, key)) state.settings[key] = incomingSettings[key];
+    state.settings.shareReviews = state.settings.shareReviews !== false;
+    state.settings.reviewServiceUrl = String(state.settings.reviewServiceUrl || '').trim();
     state.settings = { ...DEFAULT_SETTINGS, ...state.settings };
     saveSettings();
     state.currentReport = null; state.review = null; state.puzzle = null; state.dailyPuzzle = null; state.themedPuzzle = null;
@@ -1719,6 +2034,7 @@ async function reloadData() {
   state.analyses = Object.fromEntries(analyses.map((analysis) => [analysis.gameId, analysis]));
   state.reports = reports; state.puzzles = puzzles; state.weaknesses = weaknesses;
   state.progress = Object.fromEntries(progress.map((item) => [item.id || item.puzzleId, item]));
+  await linkLocalReviews();
   if (!state.players.some((player) => player.id === state.activePlayerId)) state.activePlayerId = state.players[0]?.id || null;
 }
 
@@ -1728,7 +2044,7 @@ async function clearAllData() {
     storageKeys().filter((key) => key.startsWith('postmortem.')).forEach((key) => storageRemove(key));
     state.players = []; state.games = []; state.analyses = {}; state.reports = []; state.puzzles = []; state.progress = {}; state.weaknesses = [];
     state.activePlayerId = null; state.currentReport = null; state.review = null; state.puzzle = null; state.dailyPuzzle = null; state.themedPuzzle = null;
-    state.settings = { ...DEFAULT_SETTINGS }; state.tab = 'dashboard'; history.replaceState(null, '', '#dashboard'); closeModal(); render(); toast('Local Postmortem data cleared.', 'success');
+    state.settings = { ...DEFAULT_SETTINGS }; state.sharedReviewStatus = { state: 'idle', message: 'Local data cleared. Published shared reviews remain on the Render service.' }; state.tab = 'dashboard'; history.replaceState(null, '', '#dashboard'); closeModal(); render(); toast('Local Postmortem data cleared. Published shared reviews were not deleted.', 'success');
   } catch (error) { toast(`Could not clear all data: ${error.message}`, 'error'); }
 }
 
@@ -1748,7 +2064,13 @@ function importPgn(form) {
     game.playerId = player.id; game.username = player.username;
     // Imported PGNs need a stable ID across repeated backups, not a random collision.
     if (!game.url) game.url = null;
-    state.games = [...state.games.filter((item) => item.id !== game.id), game]; dbPut('games', game).then(() => { closeModal(); render(); toast(`PGN imported: ${game.moves.length} plies from ${game.opponent}.`, 'success'); }).catch((error) => toast(`Could not save PGN: ${error.message}`, 'error'));
+    state.games = [...state.games.filter((item) => item.id !== game.id), game];
+    dbPut('games', game).then(async () => {
+      await linkLocalReviews();
+      closeModal(); render();
+      toast(`PGN imported: ${game.moves.length} plies from ${game.opponent}.`, 'success');
+      ensureSharedAnalyses([game], { notify: false }).catch(() => {});
+    }).catch((error) => toast(`Could not save PGN: ${error.message}`, 'error'));
   } catch (error) { toast(`PGN import failed: ${error.message}`, 'error', 10000); }
 }
 
@@ -1758,7 +2080,7 @@ function showTokenEditor() {
 }
 
 function showArchitecture() {
-  showModal(`<h2>How Postmortem works</h2><p>Chess.com and Lichess public APIs → normalized local game records → Stockfish WASM Web Worker → per-move evaluations and classifications → evidence-backed reports and validated puzzles.</p><div class="form-note">The modular app is a static ES-module site. IndexedDB is the primary database; localStorage holds settings, usernames/sync timestamps, active player, and optional tokens. No backend or paid service is required.</div><div class="divider"></div><h2>Raw HTML and double-click</h2><p><strong>Download raw HTML</strong> fetches the standalone <code>postmortem.html</code> file and saves it as an attachment. That file contains the app, artwork, worker, and WASM. Opening it with <code>file://</code> lets the browser parse and execute the inline classic script; no server performs the analysis. The modular ES-module version still needs HTTP. Live API imports need internet and may be limited by CORS.</p><div class="modal-actions"><button class="btn btn-secondary" data-action="download-raw-html">${icon('download')} Download raw HTML</button><button class="btn btn-primary" data-action="close-modal">Got it</button></div>`);
+  showModal(`<h2>How Postmortem works</h2><p>Chess.com and Lichess public APIs → normalized local game records → Stockfish WASM Web Worker → per-move evaluations and classifications → evidence-backed reports and validated puzzles.</p><div class="form-note">The modular app is a static ES-module site. IndexedDB is the primary database; localStorage holds settings, usernames/sync timestamps, active player, and optional tokens. Stockfish still runs locally. The optional Render web service only stores and retrieves completed shared reviews; it does not perform engine analysis.</div><div class="divider"></div><h2>Raw HTML and double-click</h2><p><strong>Download raw HTML</strong> fetches the standalone <code>postmortem.html</code> file and saves it as an attachment. That file contains the app, artwork, worker, and WASM. Opening it with <code>file://</code> lets the browser parse and execute the inline classic script; no server performs the analysis. The modular ES-module version still needs HTTP. Live API imports need internet and may be limited by CORS.</p><div class="modal-actions"><button class="btn btn-secondary" data-action="download-raw-html">${icon('download')} Download raw HTML</button><button class="btn btn-primary" data-action="close-modal">Got it</button></div>`);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1778,7 +2100,9 @@ async function handleAction(action, element) {
     case 'add-player': showConnectModal(); break;
     case 'switch-player': {
       if (state.players.length < 2) { toast('Use “Add player” to connect a second Chess.com or Lichess username.', 'info'); break; }
-      const current = activePlayer(); const index = state.players.findIndex((player) => player.id === current?.id); const next = state.players[(index + 1) % state.players.length]; state.activePlayerId = next.id; storageSet('postmortem.activePlayer', next.id); state.currentReport = null; state.review = null; state.puzzle = null; state.dailyPuzzle = null; state.themedPuzzle = null; render(); break;
+      const current = activePlayer(); const index = state.players.findIndex((player) => player.id === current?.id); const next = state.players[(index + 1) % state.players.length]; state.activePlayerId = next.id; storageSet('postmortem.activePlayer', next.id); state.currentReport = null; state.review = null; state.puzzle = null; state.dailyPuzzle = null; state.themedPuzzle = null; render();
+      ensureSharedAnalyses(playerGames(next), { notify: false }).catch(() => {});
+      break;
     }
     case 'open-review': openReview(gameId); break;
     case 'jump-ply': setReviewPly(Number(element.dataset.ply) || 0); break;
@@ -1807,7 +2131,7 @@ async function handleAction(action, element) {
       }
       break;
     }
-    case 'analyze-game': { const game = state.games.find((item) => item.id === gameId); if (!game || game.playerId !== activePlayer()?.id) { toast('That game is not in the active player’s library.', 'error'); break; } await analyzeGame(game, { resume: ['paused', 'analyzing'].includes(analysisFor(game.id)?.status) }); break; }
+    case 'analyze-game': { const game = state.games.find((item) => item.id === gameId); if (!game || game.playerId !== activePlayer()?.id) { toast('That game is not in the active player’s library.', 'error'); break; } const currentAnalysis = analysisFor(game.id); await analyzeGame(game, { resume: ['paused', 'analyzing'].includes(currentAnalysis?.status), force: isCompleteAnalysis(currentAnalysis) }); break; }
     case 'analyze-recent': await analyzeRecent(); break;
     case 'pause-analysis': { const job = state.analysisJobs.get(gameId); if (job) { job.cancelled = true; job.description = 'Stopping Stockfish and saving partial results…'; engineInstance().stop(); updateJobUI(job); } break; }
     case 'cancel-job': { const job = state.jobs.get(element.dataset.playerId); if (job) { job.cancelled = true; job.controller?.abort(); job.description = 'Cancelling…'; updateJobUI(job); } const analysis = [...state.analysisJobs.values()].find((item) => item.playerId === element.dataset.playerId); if (analysis) { analysis.cancelled = true; engineInstance().stop(); } break; }
@@ -1839,8 +2163,9 @@ async function handleAction(action, element) {
     case 'edit-token': showTokenEditor(); break;
     case 'clear-token': { const player = activePlayer(); if (player) { storageRemove(tokenKey(player)); toast('Lichess token removed from this browser.', 'success'); render(); } break; }
     case 'export-data': await exportAllData(); break;
+    case 'publish-reviews': await publishSavedReviews(); break;
     case 'download-raw-html': await downloadRawHtml(); break;
-    case 'confirm-clear': if (state.jobs.size || state.analysisJobs.size) { toast('Stop the active sync or analysis before clearing local data.', 'info', 10000); break; } showModal(`<h2>Clear everything?</h2><p>This permanently removes imported games, analyses, reports, puzzles, and local settings from this browser. This cannot be undone unless you exported a backup.</p><div class="modal-actions"><button class="btn btn-ghost" data-action="close-modal">Keep my data</button><button class="btn btn-danger" data-action="clear-all">Yes, clear local data</button></div>`); break;
+    case 'confirm-clear': if (state.jobs.size || state.analysisJobs.size) { toast('Stop the active sync or analysis before clearing local data.', 'info', 10000); break; } showModal(`<h2>Clear everything?</h2><p>This permanently removes imported games, analyses, reports, puzzles, and local settings from this browser. Published completed reviews remain on the Render service. Download a backup first if you may want the local data later.</p><div class="modal-actions"><button class="btn btn-ghost" data-action="close-modal">Keep my data</button><button class="btn btn-danger" data-action="clear-all">Yes, clear local data</button></div>`); break;
     case 'clear-all': if (state.jobs.size || state.analysisJobs.size) { toast('Stop the active sync or analysis before clearing local data.', 'info', 10000); break; } await clearAllData(); break;
     case 'show-architecture': showArchitecture(); break;
     default: break;
@@ -1931,10 +2256,12 @@ document.addEventListener('change', (event) => {
   }
   const setting = event.target.dataset.setting;
   if (setting) {
-    const value = setting === 'sounds' ? event.target.value === 'true'
-      : ['depth', 'maxGames', 'maxMonths', 'weaknessThreshold'].includes(setting) ? Number(event.target.value) : event.target.value;
+    const value = ['sounds', 'shareReviews'].includes(setting) ? event.target.value === 'true'
+      : ['depth', 'maxGames', 'maxMonths', 'weaknessThreshold'].includes(setting) ? Number(event.target.value)
+        : setting === 'reviewServiceUrl' ? event.target.value.trim() : event.target.value;
     state.settings[setting] = value; saveSettings();
     if (setting === 'sounds' && value) playReviewSound('arrow');
+    if (setting === 'shareReviews' || setting === 'reviewServiceUrl') state.sharedReviewStatus = { state: 'idle', message: 'Shared review settings saved. Open a game or publish saved reviews to retry.' };
     render();
     if (setting === 'maxGames' || setting === 'maxMonths') toast('Fetch cap saved. Sync again to apply it.', 'info');
   }
@@ -1967,7 +2294,10 @@ async function init() {
   const hash = location.hash.slice(1); if (TABS.some(([name]) => name === hash)) state.tab = hash;
   render();
   if (!window.__POSTMORTEM_STANDALONE__ && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
-  setTimeout(() => { maybeAutoSync().catch((error) => console.warn('Automatic sync failed:', error)); }, 1200);
+  setTimeout(() => {
+    maybeAutoSync().catch((error) => console.warn('Automatic sync failed:', error));
+    ensureSharedAnalyses(playerGames(activePlayer()), { notify: false }).catch(() => {});
+  }, 1200);
 }
 
 init();

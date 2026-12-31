@@ -1,5 +1,7 @@
 import { Chess, DEFAULT_POSITION } from './vendor/chess.js';
 
+export { reviewKeyForGame } from './review.js';
+
 /** Postmortem's pure data helpers. No network or DOM access lives in this file. */
 
 export const ENGINE_NAME = 'Stockfish 19 Lite WASM';
@@ -11,6 +13,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   analyzeEveryMove: true,
   weaknessThreshold: 3,
   sounds: true,
+  shareReviews: true,
+  reviewServiceUrl: '',
 });
 
 export const PIECE_VALUES = Object.freeze({ p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 });
