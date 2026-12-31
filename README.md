@@ -12,12 +12,17 @@ The core app has no build step and no npm dependencies to install.
 python3 -m http.server 8000 --bind 0.0.0.0
 ```
 
-Open `http://localhost:8000`. Use a static HTTP host such as GitHub Pages for sharing. Do **not** open `index.html` through `file://`: ES modules, Web Workers, and WASM need an HTTP origin. The single-threaded Stockfish build does not require COOP/COEP cross-origin isolation headers.
+Open `http://localhost:8000`. Use a static HTTP host such as GitHub Pages for sharing. Do **not** open the modular `index.html` through `file://`: ES modules, Web Workers, and WASM need an HTTP origin. The single-threaded Stockfish build does not require COOP/COEP cross-origin isolation headers.
+
+For a double-clickable deliverable, use **`postmortem.html`**. It embeds the app, chess.js, local board/piece artwork, the Stockfish worker, and the real WASM binary. It was tested directly through `file://` in Chromium as well as over HTTP. Settings → **Download raw HTML** downloads that complete file; a raw static file is simply served bytes with an attachment disposition, and the browser—not a server—runs the inline classic script. Keep a local copy for offline use. Live Chess.com/Lichess imports still need internet and may be subject to CORS.
 
 ```bash
-npm test                 # pure parsing, scoring, report, and puzzle tests
+npm test                 # pure parsing, scoring, report, review, and puzzle tests
 npm start                # same static server as above
+python3 scripts/build-standalone.py  # regenerate postmortem.html (optional build)
 ```
+
+The optional builder uses pinned esbuild `0.25.0`; the normal modular app still has no build step.
 
 ## Connect real games
 
@@ -51,7 +56,7 @@ The default and only included engine provider is **Stockfish 19 Lite WASM**, pin
 
 Mate scores are retained in the raw eval fields. Their contribution to aggregate ACPL is capped at 1,000 cp so one forced mate does not make the average meaningless. Tactic tags are heuristics, not claims that Stockfish labelled the move with those themes.
 
-Review mode includes a touch-friendly board, move list, eval bar/graph, best-move arrow, key-moment sidebar, try-it mode, and annotated PGN export. Partial, paused, failed, and complete analyses are visibly different; only complete analyses feed reports and generated puzzles.
+Review mode includes a touch-friendly wooden board with local classic SVG pieces, move list, eval bar/graph, best-move arrow, key-moment sidebar, try-it mode, and annotated PGN export. Use **Previous/Next** or the **Left/Right arrow keys** to step through plies. **Draw yellow arrows** lets you choose a starting square and destination; annotations are yellow, saved per game and ply, included in backups, and removable with **Clear yellow**. Optional generated move/capture/check/annotation sounds can be turned off in Settings. Partial, paused, failed, and complete analyses are visibly different; only complete analyses feed reports and generated puzzles.
 
 ## Reports and training
 
@@ -94,10 +99,14 @@ A service worker caches the app shell and pinned engine assets after the first s
 
 ```text
 index.html                 app shell and responsive/print styles
+postmortem.html            generated self-contained shareable/raw HTML build
 app.js                     UI, API clients, IndexedDB, Stockfish worker client
 core.js                    pure parsing, scoring, reports, puzzles, PGN helpers
+board-assets.js            generated data-URL board and piece assets
+assets/                    local wooden textures, Merida SVGs, and attribution
+scripts/build-standalone.py optional reproducible standalone builder
 sw.js                      offline app-shell cache
-vendor/                    pinned chess.js and Stockfish WASM + licenses
+vendor/                    pinned chess.js, Stockfish WASM, and licenses
 tests/core.test.js         offline unit tests
 docs/ARCHITECTURE.md       data flow and analysis algorithm
 docs/API_NOTES.md          endpoints, pagination, errors, and quirks
@@ -115,6 +124,9 @@ data/README.md            puzzle-source policy
 - [ ] Save as PDF and choose **Save as PDF** in the browser print dialog.
 - [ ] Export all data, clear the workspace, and import the backup. Players, games, analyses, reports, puzzles, and progress return; tokens do not.
 - [ ] Go offline after the first load. The app shell and saved state still open; sync shows an honest offline/error state.
+- [ ] In Review, use Previous/Next and Left/Right arrow keys; confirm the best arrow belongs to the visible ply.
+- [ ] Draw a yellow arrow, reload, and confirm it is restored; clear it and confirm it stays cleared.
+- [ ] Download raw HTML from Settings and open the downloaded standalone file directly in Chromium; test Stockfish initialization.
 - [ ] Check a mobile viewport. The board, navigation, forms, and tables remain usable.
 
 ## Known limits
@@ -131,5 +143,6 @@ data/README.md            puzzle-source policy
 
 - `chess.js` **1.4.0** — `vendor/chess.js`, MIT license in `vendor/CHESS.JS-LICENSE.txt`.
 - `stockfish` **19.0.2**, `lite-single` browser build — `vendor/stockfish-19-lite-single.js` and `.wasm`, GPL-3.0 notices in `vendor/STOCKFISH-LICENSE.txt` and `vendor/STOCKFISH-README.md`. The UCI-reported label is **Stockfish 19 Lite WASM**.
+- **Merida** pieces by Armando Hernandez Marroquin — unchanged SVGs in `assets/pieces/`, GPL-2-or-later; attribution and license are in `assets/README.md` and `vendor/MERIDA-GPL-2.txt`. The wooden textures are generated locally for this project.
 
 To update a dependency, download the exact new pinned release, replace both engine JS/WASM files together, update this README and the engine label, and bump the service-worker cache version in `sw.js`. Run `npm test` and the browser verification checklist afterward.

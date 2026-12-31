@@ -1,11 +1,12 @@
 import { Chess, DEFAULT_POSITION } from './vendor/chess.js';
+import { PIECE_URLS, WOOD_URLS } from './board-assets.js';
 import {
   ENGINE_NAME, DEFAULT_SETTINGS, clamp, normalizeUsername, playerId, colorName,
   cpToWinPercent, scoreToCp, formatCp, formatDate, resultLabel,
   parsePgn, normalizeChessComGame, normalizeLichessGame, gameFromPgn,
   phaseForMove, detectTacticalThemes, classifyMove, analysisAcpl, analysisBlunders, filterGames,
   buildReport, reportMarkdown, annotatePgn, generatePuzzles,
-  schedulePuzzle, parseLichessPuzzlePayload, downloadText,
+  schedulePuzzle, parseLichessPuzzlePayload, downloadText, reviewEvalAtPly, normalizeReviewArrows,
 } from './core.js';
 
 const DB_NAME = 'postmortem';
@@ -230,7 +231,21 @@ function icon(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="curre
 function renderNav() {
   const player = activePlayer();
   const counts = { games: playerGames(player).length, report: state.reports.filter((report) => report.playerId === player?.id).length, puzzles: puzzlesForPlayer(player).length };
-  $('#nav').innerHTML = TABS.map(([tab, label, iconName]) => `<button class="nav-item ${state.tab === tab ? 'active' : ''}" data-tab="${tab}">${icon(iconName)}<span>${label}</span>${counts[tab] != null && counts[tab] ? `<span class="nav-count">${counts[tab]}</span>` : ''}</button>`).join('');
+  const nav = $('#nav');
+  // Keep navigation buttons attached during board and analysis rerenders.
+  if (nav.children.length !== TABS.length) {
+    nav.innerHTML = TABS.map(([tab, label, iconName]) => `<button class="nav-item" data-tab="${tab}">${icon(iconName)}<span>${label}</span></button>`).join('');
+  }
+  for (const [tab] of TABS) {
+    const button = nav.querySelector(`[data-tab="${tab}"]`);
+    button.classList.toggle('active', state.tab === tab);
+    const count = counts[tab];
+    let badge = button.querySelector('.nav-count');
+    if (count) {
+      if (!badge) { badge = document.createElement('span'); badge.className = 'nav-count'; button.append(badge); }
+      badge.textContent = count;
+    } else badge?.remove();
+  }
   const titles = Object.fromEntries(TABS.map(([tab, label]) => [tab, label]));
   $('#crumb').innerHTML = `Workspace <strong>/ ${titles[state.tab] || 'Dashboard'}</strong>`;
   $('#top-sync').disabled = !player;
@@ -940,6 +955,10 @@ function reviewChess() {
   return chess;
 }
 
+function customArrowsFor(game, ply) {
+  return normalizeReviewArrows(game?.customArrows?.[String(ply)]);
+}
+
 function boardHtml(chess, options = {}) {
   const orientation = options.orientation === 'black' ? 'black' : 'white';
   const rows = orientation === 'white' ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
@@ -955,38 +974,156 @@ function boardHtml(chess, options = {}) {
   const lastMove = options.lastMove || null;
   const checkSquare = chess.isCheck() ? (() => { const king = board.flat().find((piece) => piece?.type === 'k' && piece.color === chess.turn()); return king?.square; })() : null;
   const squareName = (row, col) => `${'abcdefgh'[col]}${8 - row}`;
-  let html = `<div class="board" data-board="${attr(options.boardType || 'review')}" role="group" aria-label="Chess board, ${orientation} orientation">`;
+  const boardType = options.boardType || 'review';
+  let html = `<div class="board ${options.arrowDrawMode ? 'arrow-drawing' : ''}" data-board="${attr(boardType)}" role="group" aria-label="Chess board, ${orientation} orientation">`;
   const displayPositions = new Map();
   rows.forEach((row, displayRow) => cols.forEach((col, displayCol) => {
     const square = squareName(row, col); displayPositions.set(square, { x: displayCol, y: displayRow });
     const piece = board[row][col];
-    const classes = [`square`, (row + col) % 2 === 0 ? 'light' : 'dark'];
+    const squareType = (row + col) % 2 === 0 ? 'light' : 'dark';
+    const classes = ['square', squareType];
     if (selected === square) classes.push('selected');
     if (legalTargets.has(square)) classes.push('legal');
     if (captureTargets.has(square)) classes.push('capture');
     if (lastMove && (lastMove.from === square || lastMove.to === square)) classes.push('last-move');
     if (checkSquare === square) classes.push('check');
+    if (options.arrowDrawMode && options.drawStart === square) classes.push('arrow-start');
     const label = `${square}${piece ? `, ${piece.color === 'w' ? 'white' : 'black'} ${piece.type}` : ', empty'}`;
-    html += `<div class="${classes.join(' ')}" data-action="square" data-square="${square}" role="button" tabindex="0" aria-label="${attr(label)}">`;
-    if (piece) html += `<span class="piece ${piece.color === 'w' ? 'white' : 'black'}" aria-hidden="true">${GLYPHS[piece.color][piece.type]}</span>`;
+    const wood = WOOD_URLS[squareType];
+    html += `<div class="${classes.join(' ')}" style="background-image:url('${wood}')" data-action="square" data-square="${square}" role="button" tabindex="0" aria-label="${attr(label)}">`;
+    if (piece) {
+      const pieceUrl = PIECE_URLS[`${piece.color}${piece.type.toUpperCase()}`];
+      html += pieceUrl
+        ? `<img class="piece ${piece.color === 'w' ? 'white' : 'black'}" src="${pieceUrl}" alt="" aria-hidden="true" draggable="false">`
+        : `<span class="piece ${piece.color === 'w' ? 'white' : 'black'}" aria-hidden="true">${GLYPHS[piece.color][piece.type]}</span>`;
+    }
     if (displayRow === 7) html += `<span class="coord file">${'abcdefgh'[col]}</span>`;
     if (displayCol === 0) html += `<span class="coord rank">${8 - row}</span>`;
     html += '</div>';
   }));
-  if (options.arrow && options.arrow.from && options.arrow.to) {
-    const from = displayPositions.get(options.arrow.from); const to = displayPositions.get(options.arrow.to);
-    if (from && to) {
-      const x1 = from.x * 100 + 50; const y1 = from.y * 100 + 50; const x2 = to.x * 100 + 50; const y2 = to.y * 100 + 50;
-      html += `<svg class="board-arrows" viewBox="0 0 800 800" preserveAspectRatio="none" aria-hidden="true"><defs><marker id="arrow-head" markerWidth="8" markerHeight="8" refX="5" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" fill="var(--accent)"/></marker></defs><line x1="${x1 * 8}" y1="${y1 * 8}" x2="${x2 * 8}" y2="${y2 * 8}" marker-end="url(#arrow-head)"/></svg>`;
+  const arrows = [];
+  if (options.arrow?.from && options.arrow?.to) arrows.push({ from: options.arrow.from, to: options.arrow.to, kind: 'engine' });
+  for (const arrow of normalizeReviewArrows(options.customArrows)) arrows.push({ ...arrow, kind: 'custom' });
+  if (arrows.length) {
+    const markerPrefix = `postmortem-${boardType}-arrow`;
+    html += `<svg class="board-arrows" viewBox="0 0 800 800" preserveAspectRatio="none" aria-hidden="true"><defs>`;
+    for (const [kind, color] of [['engine', '#83b9ff'], ['custom', '#ffd84d']]) {
+      html += `<marker id="${markerPrefix}-${kind}" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L0,7 L7,3.5 z" fill="${color}"/></marker>`;
     }
+    html += '</defs>';
+    for (const arrow of arrows) {
+      const from = displayPositions.get(arrow.from); const to = displayPositions.get(arrow.to);
+      if (!from || !to || (from.x === to.x && from.y === to.y)) continue;
+      const dx = (to.x - from.x) * 100; const dy = (to.y - from.y) * 100;
+      const length = Math.hypot(dx, dy); const trim = 12;
+      const x1 = from.x * 100 + 50 + dx / length * trim; const y1 = from.y * 100 + 50 + dy / length * trim;
+      const x2 = to.x * 100 + 50 - dx / length * trim; const y2 = to.y * 100 + 50 - dy / length * trim;
+      html += `<line class="arrow-${arrow.kind}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" marker-end="url(#${markerPrefix}-${arrow.kind})"/>`;
+    }
+    html += '</svg>';
   }
   html += '</div>';
   return html;
 }
 
+let reviewAudioContext = null;
+function playReviewSound(kind = 'move') {
+  if (state.settings.sounds === false) return;
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  try {
+    reviewAudioContext ||= new AudioContextClass();
+    if (reviewAudioContext.state === 'suspended') reviewAudioContext.resume().catch(() => {});
+    const notes = kind === 'check' ? [[440, 0], [660, 0.075]] : [[
+      kind === 'capture' ? 120 : kind === 'arrow' ? 440 : kind === 'error' ? 150 : 210,
+      0,
+    ]];
+    const now = reviewAudioContext.currentTime;
+    for (const [frequency, offset] of notes) {
+      const oscillator = reviewAudioContext.createOscillator();
+      const gain = reviewAudioContext.createGain();
+      const start = now + offset;
+      const duration = kind === 'arrow' ? 0.07 : 0.055;
+      oscillator.type = kind === 'capture' ? 'triangle' : 'sine';
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(kind === 'arrow' ? 0.018 : 0.025, start + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      oscillator.connect(gain); gain.connect(reviewAudioContext.destination);
+      oscillator.start(start); oscillator.stop(start + duration + 0.01);
+    }
+  } catch { /* Audio is optional; a browser policy must not break review. */ }
+}
+
+function setReviewPly(nextPly, { sound = true } = {}) {
+  const review = state.review;
+  if (!review || review.tryBusy) return;
+  const game = state.games.find((item) => item.id === review.gameId);
+  if (!game) return;
+  const next = clamp(Number(nextPly) || 0, 0, game.moves?.length || 0);
+  if (next === (review.ply || 0)) return;
+  review.ply = next;
+  review.tryMode = false;
+  clearTryState(review);
+  review.selected = null; review.drawStart = null; review.drawArrows = false; review.message = '';
+  if (sound) playReviewSound('move');
+  render();
+}
+
+function stepReviewPly(delta) {
+  if (state.review) setReviewPly((state.review.ply || 0) + delta);
+}
+
+async function addCustomArrow(from, to) {
+  const review = state.review;
+  const game = state.games.find((item) => item.id === review?.gameId);
+  if (!review || !game || review.tryMode || review.tryBusy) return;
+  if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to) || from === to) {
+    review.message = 'Choose two different squares for the yellow arrow.'; render(); return;
+  }
+  const existing = customArrowsFor(game, review.ply);
+  if (existing.some((arrow) => arrow.from === from && arrow.to === to)) {
+    review.message = 'That yellow arrow is already on this position.'; render(); return;
+  }
+  if (existing.length >= 12) {
+    review.message = 'A position can have up to 12 yellow arrows. Clear some before adding more.'; render(); return;
+  }
+  const updatedGame = {
+    ...game,
+    customArrows: { ...(game.customArrows || {}), [String(review.ply)]: [...existing, { from, to }] },
+  };
+  try {
+    await dbPut('games', updatedGame);
+    state.games = state.games.map((item) => item.id === game.id ? updatedGame : item);
+    review.drawStart = null;
+    review.message = `Yellow arrow ${from} → ${to} saved for this position.`;
+    playReviewSound('arrow');
+  } catch (error) {
+    review.message = `Could not save the yellow arrow: ${error.message}`;
+    toast(`Could not save the arrow: ${error.message}`, 'error', 10000);
+  }
+  render();
+}
+
+async function clearCustomArrows() {
+  const review = state.review;
+  const game = state.games.find((item) => item.id === review?.gameId);
+  if (!review || !game) return;
+  const customArrows = { ...(game.customArrows || {}) };
+  delete customArrows[String(review.ply)];
+  const updatedGame = { ...game, customArrows };
+  try {
+    await dbPut('games', updatedGame);
+    state.games = state.games.map((item) => item.id === game.id ? updatedGame : item);
+    review.drawStart = null; review.message = 'Yellow arrows cleared for this position.';
+    playReviewSound('move');
+  } catch (error) { toast(`Could not clear arrows: ${error.message}`, 'error', 10000); }
+  render();
+}
+
 function clearTryState(review) {
   if (!review) return;
-  Object.assign(review, { tryFen: null, tryBasePly: review.ply || 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null, tryBeforeCp: null, tryAfterCp: null, tryBusy: false });
+  Object.assign(review, { tryFen: null, tryBasePly: review.ply || 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null, tryBeforeCp: null, tryAfterCp: null, tryBusy: false, drawStart: null });
 }
 
 function openReview(gameId, moveIndex = null) {
@@ -997,7 +1134,7 @@ function openReview(gameId, moveIndex = null) {
     orientation: game.playerColor === 'b' ? 'black' : 'white', selected: null, tryMode: false,
     tryFen: null, tryBasePly: 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null,
     tryBeforeCp: null, tryAfterCp: null, tryBusy: false,
-    showArrows: true, message: '',
+    showArrows: true, drawArrows: false, drawStart: null, message: '',
   };
   state.tab = 'review'; history.replaceState(null, '', '#review'); render();
 }
@@ -1016,25 +1153,38 @@ function renderReview() {
   const tryMode = state.review.tryMode;
   const currentMove = ply > 0 ? game.moves?.[ply - 1] : null;
   const currentAnalysis = ply > 0 ? analysis?.moves?.[ply - 1] : null;
-  const currentEval = ply === 0 ? analysis?.evals?.[0] : currentAnalysis;
+  const currentEval = reviewEvalAtPly(analysis, ply) || currentAnalysis;
   let whiteCp = null;
   if (state.review.tryEval) {
     const cp = scoreToCp(state.review.tryEval);
     whiteCp = chess.turn() === 'w' ? cp : -cp;
   } else if (currentEval) {
-    const cp = currentEval.afterCp != null ? currentEval.afterCp : currentEval.cp;
+    const cp = currentEval.cp != null ? currentEval.cp : currentEval.afterCp;
     whiteCp = chess.turn() === 'w' ? cp : -cp;
   }
   const whiteWin = whiteCp == null ? 50 : cpToWinPercent(whiteCp);
   const keyMoments = (analysis?.moves || []).filter((move) => ['Mistake', 'Blunder'].includes(move.classification) || move.missedWin);
-  const engineMove = tryMode ? null : currentAnalysis || (ply === 0 && analysis?.evals?.[0] ? { bestMove: analysis.evals[0].bestMove || analysis.evals[0].pv?.[0] || '', bestSan: analysis.evals[0].pv?.length ? pvToSan(game.moves[0]?.before || game.initialFen, analysis.evals[0].pv).san[0] : '', bestLine: analysis.evals[0].pv?.length ? pvToSan(game.moves[0]?.before || game.initialFen, analysis.evals[0].pv).san : [] } : null);
+  const positionEval = tryMode ? null : reviewEvalAtPly(analysis, ply);
+  const enginePv = Array.isArray(positionEval?.pv) && positionEval.pv.length
+    ? positionEval.pv
+    : Array.isArray(positionEval?.bestLineUci) && positionEval.bestLineUci.length
+      ? positionEval.bestLineUci
+      : positionEval?.bestMove ? [positionEval.bestMove] : [];
+  const engineBestUci = positionEval?.bestMove || positionEval?.bestUci || enginePv[0] || '';
+  const engineLine = enginePv.length ? pvToSan(chess.fen(), enginePv) : { san: [], uci: [] };
+  const engineMove = positionEval ? {
+    bestMove: engineBestUci,
+    bestSan: engineLine.san[0] || positionEval.bestSan || '',
+    bestLine: engineLine.san.length ? engineLine.san : positionEval.bestLine || [],
+  } : null;
   const lastMove = tryMode && state.review.tryLastMove ? state.review.tryLastMove : currentMove ? { from: currentMove.from, to: currentMove.to } : null;
-  const arrow = !tryMode && state.review.showArrows && engineMove?.bestMove ? { from: engineMove.bestMove.slice(0, 2), to: engineMove.bestMove.slice(2, 4) } : null;
+  const arrow = !tryMode && state.review.showArrows && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(engineBestUci) ? { from: engineBestUci.slice(0, 2), to: engineBestUci.slice(2, 4) } : null;
+  const customArrows = !tryMode ? customArrowsFor(game, ply) : [];
   const analysisRunning = state.analysisJobs.has(game.id);
-  const actions = `<button class="btn btn-secondary" data-action="toggle-arrows">${state.review.showArrows ? 'Hide' : 'Show'} best arrow</button><button class="btn btn-primary" data-action="analyze-game" data-game-id="${attr(game.id)}" ${analysisRunning ? 'disabled' : ''}>${analysisRunning ? 'Analysis running…' : analysis?.status === 'complete' ? 'Re-analyze' : ['paused', 'analyzing'].includes(analysis?.status) ? 'Resume analysis' : 'Analyze with Stockfish'}</button>`;
+  const actions = `<button class="btn btn-secondary" data-action="toggle-arrows" aria-pressed="${state.review.showArrows}">${state.review.showArrows ? 'Hide' : 'Show'} best move arrow</button><button class="btn btn-primary" data-action="analyze-game" data-game-id="${attr(game.id)}" ${analysisRunning ? 'disabled' : ''}>${analysisRunning ? 'Analysis running…' : analysis?.status === 'complete' ? 'Re-analyze' : ['paused', 'analyzing'].includes(analysis?.status) ? 'Resume analysis' : 'Analyze with Stockfish'}</button>`;
   return `${pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions)}${renderAnalysisJobs(game.playerId)}
-    <div class="review-layout"><section class="card review-board-card"><div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow })}</div><div class="board-caption"><span>Click a square to inspect legal moves</span><span>${state.review.tryMode ? 'Try-it mode is on' : 'Review mode'}</span></div><div class="eval-bar-wrap"><span class="tiny muted">White</span><div class="eval-bar"><div class="eval-bar-white" style="width:${whiteWin}%"></div><div class="eval-bar-black"></div></div><span class="eval-number">${whiteCp == null ? '—' : formatCp(whiteCp)}</span><span class="tiny muted">Black</span></div>${state.review.tryBusy ? '<div class="form-note" style="margin-top:13px">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note" style="margin-top:13px;color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}<div class="row" style="margin-top:15px;flex-wrap:wrap"><button class="btn ${state.review.tryMode ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-try" ${state.review.tryBusy ? 'disabled' : ''}>${icon('play')} ${state.review.tryMode ? 'Exit try-it mode' : 'Try a move'}</button><button class="btn btn-ghost btn-small" data-action="reset-review">Reset position</button><button class="btn btn-ghost btn-small" data-action="export-pgn" data-game-id="${attr(game.id)}">${icon('download')} Annotated PGN</button>${game.url ? `<a class="btn btn-ghost btn-small" href="${attr(safeUrl(game.url))}" target="_blank" rel="noreferrer">Original game ${icon('external')}</a>` : ''}</div></section>
-    <aside class="review-side"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Moves</h2><p class="card-subtitle">Select any ply to jump</p></div><span class="pill">${game.moves?.length || 0} plies</span></div>${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Key moments</h2><p class="card-subtitle">Mistakes, blunders, missed wins</p></div></div>${keyMoments.length ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.index}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>` : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine line</h2><p class="card-subtitle">${analysis ? escapeHtml(analysis.engine) : 'No analysis yet'}</p></div>${analysis ? `<span class="pill pill-green">depth ${analysis.depth}</span>` : ''}</div>${engineMove ? `<div class="engine-line">${engineMove.bestSan ? `<span>Best:</span> ${escapeHtml(engineMove.bestSan)}<br>` : ''}${engineMove.bestLine?.length ? `<span>Line:</span> ${escapeHtml(engineMove.bestLine.join(' '))}` : '<span>No principal variation returned for this position.</span>'}</div>` : emptyState('engine', 'Engine line unavailable', 'Analyze this game to populate best moves and principal variations.')}</div></aside></div>
+    <div class="review-layout"><section class="card review-board-card"><div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows, arrowDrawMode: state.review.drawArrows, drawStart: state.review.drawStart })}</div><div class="board-caption"><span>${state.review.drawArrows ? (state.review.drawStart ? `Draw mode: choose the destination for ${state.review.drawStart}` : 'Draw mode: choose the starting square') : 'Click a square to inspect legal moves'}</span><span>${state.review.tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div><div class="review-navigation" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div><div class="eval-bar-wrap"><span class="tiny muted">White</span><div class="eval-bar"><div class="eval-bar-white" style="width:${whiteWin}%"></div><div class="eval-bar-black"></div></div><span class="eval-number">${whiteCp == null ? '—' : formatCp(whiteCp)}</span><span class="tiny muted">Black</span></div>${state.review.tryBusy ? '<div class="form-note" style="margin-top:13px">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note" style="margin-top:13px;color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}<div class="row" style="margin-top:15px;flex-wrap:wrap"><button class="btn ${state.review.tryMode ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-try" ${state.review.tryBusy ? 'disabled' : ''}>${icon('play')} ${state.review.tryMode ? 'Exit try-it mode' : 'Try a move'}</button><button class="btn ${state.review.drawArrows ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-draw-arrows" aria-pressed="${state.review.drawArrows}" ${state.review.tryBusy ? 'disabled' : ''}>${state.review.drawArrows ? 'Done drawing' : 'Draw yellow arrows'}</button><button class="btn btn-ghost btn-small" data-action="clear-custom-arrows" ${customArrows.length ? '' : 'disabled'}>Clear yellow</button><button class="btn btn-ghost btn-small" data-action="reset-review">Reset position</button><button class="btn btn-ghost btn-small" data-action="export-pgn" data-game-id="${attr(game.id)}">${icon('download')} Annotated PGN</button>${game.url ? `<a class="btn btn-ghost btn-small" href="${attr(safeUrl(game.url))}" target="_blank" rel="noreferrer">Original game ${icon('external')}</a>` : ''}</div></section>
+    <aside class="review-side"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Moves</h2><p class="card-subtitle">Select any ply to jump</p></div><span class="pill">${game.moves?.length || 0} plies</span></div>${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Key moments</h2><p class="card-subtitle">Mistakes, blunders, missed wins</p></div></div>${keyMoments.length ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>` : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine line</h2><p class="card-subtitle">${analysis ? escapeHtml(analysis.engine) : 'No analysis yet'}</p></div>${analysis ? `<span class="pill pill-green">depth ${analysis.depth}</span>` : ''}</div>${engineMove ? `<div class="engine-line">${engineMove.bestSan ? `<span>Best:</span> ${escapeHtml(engineMove.bestSan)}<br>` : ''}${engineMove.bestLine?.length ? `<span>Line:</span> ${escapeHtml(engineMove.bestLine.join(' '))}` : '<span>No principal variation returned for this position.</span>'}</div>` : emptyState('engine', 'Engine line unavailable', 'Analyze this game to populate best moves and principal variations.')}</div></aside></div>
     ${analysis?.moves?.length ? `<div class="card card-pad" style="margin-top:18px"><div class="card-head"><div><h2 class="card-title">Evaluation graph</h2><p class="card-subtitle">Win percentage from the player’s perspective · click a point to jump</p></div><span class="pill">${analysis.engine}</span></div>${evalGraph(analysis, game)}</div>` : ''}`;
 }
 
@@ -1071,8 +1221,20 @@ function evalGraph(analysis, game) {
   return `<div class="chart"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Evaluation trend"><line class="chart-grid" x1="${pad.left}" y1="${y(100)}" x2="${width - pad.right}" y2="${y(100)}"/><line class="chart-grid" x1="${pad.left}" y1="${y(50)}" x2="${width - pad.right}" y2="${y(50)}"/><line class="chart-grid" x1="${pad.left}" y1="${y(0)}" x2="${width - pad.right}" y2="${y(0)}"/><text class="chart-label" x="3" y="${y(100) + 3}">100%</text><text class="chart-label" x="18" y="${y(50) + 3}">50%</text><text class="chart-label" x="22" y="${y(0) + 3}">0%</text><polygon class="chart-area" points="${area}"/><polyline class="chart-line" points="${points}"/>${values.map((value, index) => `<circle class="chart-dot" data-action="jump-ply" data-ply="${moves[index].index + 1}" cx="${x(index)}" cy="${y(value)}" r="4"><title>Move ${moves[index].moveNumber} ${escapeHtml(moves[index].san)}: ${Math.round(value)}%</title></circle>`).join('')}<text class="chart-label" x="${pad.left}" y="${height - 7}">${escapeHtml(formatDate(moves[0] ? game.date : ''))}</text><text class="chart-label" x="${width - 75}" y="${height - 7}">${moves.length} player moves</text></svg></div>`;
 }
 
-function handleReviewSquare(square) {
+async function handleReviewSquare(square) {
   if (!state.review || state.review.tryBusy) return;
+  if (state.review.drawArrows && !state.review.tryMode) {
+    if (!state.review.drawStart) {
+      state.review.drawStart = square;
+      state.review.message = `Starting yellow arrow at ${square}. Choose its destination.`;
+      playReviewSound('arrow'); render(); return;
+    }
+    const from = state.review.drawStart;
+    state.review.drawStart = null;
+    if (from === square) { state.review.message = 'Choose a different destination square.'; render(); return; }
+    await addCustomArrow(from, square);
+    return;
+  }
   const chess = reviewChess(); if (!chess) return;
   const previous = state.review.selected;
   if (!previous) { state.review.selected = square; state.review.message = ''; render(); return; }
@@ -1081,7 +1243,7 @@ function handleReviewSquare(square) {
   try { legal = chess.moves({ square: previous, verbose: true }).some((move) => move.to === square); } catch {}
   if (!legal) { state.review.selected = square; state.review.message = ''; render(); return; }
   if (!state.review.tryMode) { state.review.message = 'Legal move highlighted. Enable “Try a move” to test it against the engine line.'; state.review.selected = null; render(); return; }
-  attemptReviewMove(previous, square);
+  await attemptReviewMove(previous, square);
 }
 
 async function attemptReviewMove(from, to) {
@@ -1096,6 +1258,7 @@ async function attemptReviewMove(from, to) {
   let played;
   try { played = chess.move({ from, to, promotion: 'q' }); }
   catch { review.message = 'That move is not legal in the current position.'; review.selected = null; render(); return; }
+  playReviewSound(played.captured ? 'capture' : chess.isCheck() ? 'check' : 'move');
   const playedUci = `${played.from}${played.to}${played.promotion || ''}`;
   const actual = firstTry ? game.moves?.[basePly] : null;
   const analyzed = firstTry ? analysis?.moves?.[basePly] : null;
@@ -1440,10 +1603,10 @@ function renderSettings() {
   const token = player ? tokenFor(player) : '';
   return `${pageHead('Local workspace', 'Settings', 'Tune fetching and analysis, manage private tokens, and take your data with you.')}${playerBanner(player)}<div class="settings-layout"><div class="stack"><section class="card settings-section"><h2>Engine & analysis</h2><p>Stockfish runs locally in a Web Worker. Deeper searches take longer but can change classifications.</p><div class="setting-row"><div><label for="setting-depth">Search depth</label><p>Quick ≈ 8, standard ≈ 12, deep ≈ 18. The selected depth is recorded with every analysis.</p></div><div class="setting-control"><select class="select" id="setting-depth" data-setting="depth"><option value="8" ${Number(state.settings.depth) === 8 ? 'selected' : ''}>Quick · depth 8</option><option value="10" ${Number(state.settings.depth) === 10 ? 'selected' : ''}>Standard · depth 10</option><option value="12" ${Number(state.settings.depth) === 12 ? 'selected' : ''}>Standard · depth 12</option><option value="18" ${Number(state.settings.depth) === 18 ? 'selected' : ''}>Deep · depth 18</option><option value="25" ${Number(state.settings.depth) === 25 ? 'selected' : ''}>Very deep · depth 25</option></select></div></div><div class="setting-row"><div><label>Engine provider</label><p>${escapeHtml(ENGINE_NAME)} · single-threaded WASM, no backend required. Leela is not claimed or simulated.</p></div><button class="btn btn-secondary btn-small" data-action="test-engine">Test engine</button></div>${state.engineTest ? `<div class="${state.engineTest.error ? 'form-error' : 'form-success'}">${escapeHtml(state.engineTest.message)}</div>` : ''}</section>
     <section class="card settings-section"><h2>Fetching & evidence</h2><p>Limits protect the public APIs and your device. “Fetch more” raises the cap for the next sync.</p><div class="setting-row"><div><label for="setting-max-games">Maximum games per Lichess sync</label><p>Default 500. Chess.com uses the separate month cap below.</p></div><div class="setting-control"><input class="input" id="setting-max-games" type="number" min="1" max="5000" data-setting="maxGames" value="${state.settings.maxGames}"></div></div><div class="setting-row"><div><label for="setting-max-months">Chess.com months per sync</label><p>Newest archives are fetched first and requests are throttled to about one per second.</p></div><div class="setting-control"><input class="input" id="setting-max-months" type="number" min="1" max="120" data-setting="maxMonths" value="${state.settings.maxMonths}"></div></div><div class="setting-row"><div><label for="setting-threshold">Weakness evidence threshold</label><p>Minimum occurrences in a group. Lower values produce early signals, not statistical proof.</p></div><div class="setting-control"><select class="select" id="setting-threshold" data-setting="weaknessThreshold"><option value="1" ${Number(state.settings.weaknessThreshold) === 1 ? 'selected' : ''}>1 · exploratory</option><option value="3" ${Number(state.settings.weaknessThreshold) === 3 ? 'selected' : ''}>3 · early signal</option><option value="5" ${Number(state.settings.weaknessThreshold) === 5 ? 'selected' : ''}>5 · stronger</option><option value="10" ${Number(state.settings.weaknessThreshold) === 10 ? 'selected' : ''}>10 · conservative</option></select></div></div></section>
-    <section class="card settings-section"><h2>Appearance & privacy</h2><p>No accounts, analytics, advertising, or server-side game database.</p><div class="setting-row"><div><label>Color theme</label><p>Dark is the default chess-terminal view; light is available for daytime review.</p></div><div class="setting-control"><select class="select" data-setting="theme"><option value="dark" ${state.settings.theme === 'dark' ? 'selected' : ''}>Dark</option><option value="light" ${state.settings.theme === 'light' ? 'selected' : ''}>Light</option></select></div></div><div class="setting-row"><div><label>Lichess personal access token</label><p>${player?.source === 'lichess' ? token ? 'A token is saved in localStorage for this player only. It is never included in data exports.' : 'No token saved. Public games do not require one.' : 'Connect a Lichess player to add an optional token.'}</p></div>${player?.source === 'lichess' ? `<div class="row"><button class="btn btn-secondary btn-small" data-action="edit-token">${token ? 'Replace' : 'Add'} token</button>${token ? `<button class="btn btn-ghost btn-small" data-action="clear-token">Clear</button>` : ''}</div>` : '<span class="pill">Not applicable</span>'}</div></section>
+    <section class="card settings-section"><h2>Appearance & privacy</h2><p>No accounts, analytics, advertising, or server-side game database.</p><div class="setting-row"><div><label>Color theme</label><p>Dark is the default chess-terminal view; light is available for daytime review.</p></div><div class="setting-control"><select class="select" data-setting="theme"><option value="dark" ${state.settings.theme === 'dark' ? 'selected' : ''}>Dark</option><option value="light" ${state.settings.theme === 'light' ? 'selected' : ''}>Light</option></select></div></div><div class="setting-row"><div><label for="setting-sounds">Review sounds</label><p>Optional generated move, capture, check, and yellow-arrow sounds. No audio files or network requests are used.</p></div><div class="setting-control"><select class="select" id="setting-sounds" data-setting="sounds"><option value="true" ${state.settings.sounds !== false ? 'selected' : ''}>On</option><option value="false" ${state.settings.sounds === false ? 'selected' : ''}>Off</option></select></div></div><div class="setting-row"><div><label>Lichess personal access token</label><p>${player?.source === 'lichess' ? token ? 'A token is saved in localStorage for this player only. It is never included in data exports.' : 'No token saved. Public games do not require one.' : 'Connect a Lichess player to add an optional token.'}</p></div>${player?.source === 'lichess' ? `<div class="row"><button class="btn btn-secondary btn-small" data-action="edit-token">${token ? 'Replace' : 'Add'} token</button>${token ? `<button class="btn btn-ghost btn-small" data-action="clear-token">Clear</button>` : ''}</div>` : '<span class="pill">Not applicable</span>'}</div></section>
     <section class="card settings-section"><h2>Your data</h2><p>IndexedDB stores players, games, analyses, reports, weakness evidence, puzzles, and scheduling. Export includes all of them except access tokens.</p><div class="setting-row"><div><label>Storage estimate</label><p data-storage-estimate>${state.storageEstimate ? `${(state.storageEstimate.usage / 1024 / 1024).toFixed(1)} MB used · ${(state.storageEstimate.quota / 1024 / 1024 / 1024).toFixed(1)} GB quota` : 'Requesting the browser’s storage estimate…'}</p></div><button class="btn btn-secondary btn-small" data-action="export-data">${icon('download')} Download my data</button></div><div class="setting-row"><div><label>Import a Postmortem backup</label><p>Import merges records by ID and preserves your current token settings.</p></div><label class="btn btn-secondary btn-small" for="import-file">${icon('upload')} Choose JSON</label><input class="sr-only" id="import-file" type="file" accept="application/json,.json" data-action="import-file"></div></section>
     <section class="card settings-section danger-zone"><h2>Clear local workspace</h2><p>Delete imported games, analyses, reports, puzzles, and settings from this browser. Download a backup first if you may want them later.</p><button class="btn btn-danger" data-action="confirm-clear">${icon('trash')} Clear all local data</button></section></div>
-    <aside class="stack"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Privacy, in plain language</h2></div>${icon('shield')}</div><p class="card-subtitle">The app calls Chess.com and Lichess APIs directly from your browser. It does not send your games to a Postmortem server. Stockfish and chess.js are pinned local assets.</p><div class="divider"></div><p class="form-note">A Lichess token, if you choose to add one, is stored only in this browser’s localStorage. It is excluded from backups. Exporting games does not make them public.</p></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Hosting notes</h2></div>${icon('info')}</div><p class="card-subtitle">Use a static HTTP host such as GitHub Pages. ES modules, Web Workers, and WASM should not be opened through file://. The single-threaded engine does not require cross-origin isolation.</p><div class="divider"></div><button class="btn btn-secondary btn-small" data-action="show-architecture">Architecture & API notes</button></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine status</h2></div><span class="status-dot ${state.engine ? 'green' : ''}"></span></div><p class="card-subtitle">${state.engine?.uciName ? escapeHtml(state.engine.uciName) : 'Not started yet. Test the engine or analyze a game to load it.'}</p></div></aside></div>`;
+    <aside class="stack"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Privacy, in plain language</h2></div>${icon('shield')}</div><p class="card-subtitle">The app calls Chess.com and Lichess APIs directly from your browser. It does not send your games to a Postmortem server. Stockfish and chess.js are pinned local assets.</p><div class="divider"></div><p class="form-note">A Lichess token, if you choose to add one, is stored only in this browser’s localStorage. It is excluded from backups. Exporting games does not make them public.</p></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Hosting notes</h2></div>${icon('info')}</div><p class="card-subtitle">The modular app needs a static HTTP host. <strong>postmortem.html</strong> is the standalone raw HTML file: it embeds the app, artwork, Stockfish worker, and WASM and can be opened directly in Chromium. A raw static file is just downloaded bytes; the browser parses and runs it.</p><div class="divider"></div><button class="btn btn-secondary btn-small" data-action="download-raw-html">${icon('download')} Download raw HTML</button><button class="btn btn-ghost btn-small" data-action="show-architecture">Architecture & API notes</button></div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine status</h2></div><span class="status-dot ${state.engine ? 'green' : ''}"></span></div><p class="card-subtitle">${state.engine?.uciName ? escapeHtml(state.engine.uciName) : 'Not started yet. Test the engine or analyze a game to load it.'}</p></div></aside></div>`;
 }
 
 async function refreshStorageEstimate() {
@@ -1467,6 +1630,40 @@ function validBackupRecord(store, value) {
   if (store === 'puzzle_progress') return typeof (value.id || value.puzzleId) === 'string';
   if (store === 'weaknesses') return typeof value.reportId === 'string' && typeof value.playerId === 'string' && Array.isArray(value.evidence);
   return false;
+}
+
+async function downloadRawHtml() {
+  try {
+    if (location.protocol === 'file:') {
+      // file:// cannot fetch a sibling file. Clone only the clean application
+      // shell; never serialize the currently open player/game panels into a
+      // file that the user may share.
+      const clone = document.documentElement.cloneNode(true);
+      const view = clone.querySelector('#view');
+      if (view) view.innerHTML = '<div class="loading"><span><span class="spinner"></span>Opening your local workspace…</span></div>';
+      for (const selector of ['#nav', '#toast-region', '#modal-root']) {
+        const element = clone.querySelector(selector); if (element) element.innerHTML = '';
+      }
+      const crumb = clone.querySelector('#crumb'); if (crumb) crumb.innerHTML = 'Workspace <strong>/ Dashboard</strong>';
+      clone.querySelector('#offline-banner')?.classList.remove('visible');
+      clone.querySelector('#sidebar')?.classList.remove('open');
+      clone.querySelector('#mobile-overlay')?.classList.remove('visible');
+      clone.querySelector('body')?.classList.remove('light');
+      const title = clone.querySelector('title'); if (title) title.textContent = 'Postmortem — Know your game';
+      const html = `<!doctype html>\n${clone.outerHTML}`;
+      downloadText('postmortem.html', html, 'text/html;charset=utf-8');
+      toast('Clean standalone HTML copy downloaded. Dynamic game panels were not included.', 'success', 10000);
+      return;
+    }
+    const response = await fetch(new URL('./postmortem.html', location.href), { cache: 'no-store' });
+    if (!response.ok) throw new Error(`The server returned ${response.status} ${response.statusText || ''}. Regenerate postmortem.html and retry.`);
+    const html = await response.text();
+    if (!html.includes('__POSTMORTEM_STANDALONE__')) throw new Error('The downloaded file is not the standalone Postmortem build.');
+    downloadText('postmortem.html', html, 'text/html;charset=utf-8');
+    toast('Raw standalone HTML downloaded. Open the downloaded file in Chromium.', 'success', 10000);
+  } catch (error) {
+    toast(`Raw HTML download failed: ${error.message}`, 'error', 12000);
+  }
 }
 
 async function exportAllData() {
@@ -1500,7 +1697,7 @@ async function importBackup(file) {
     // Validate everything before the first write, so a bad file cannot be half-imported.
     for (const [store, values] of prepared) await dbPutMany(store, values);
     const incomingSettings = clean.settings && typeof clean.settings === 'object' ? clean.settings : {};
-    const allowedSettings = ['depth', 'maxGames', 'maxMonths', 'theme', 'analyzeEveryMove', 'weaknessThreshold'];
+    const allowedSettings = ['depth', 'maxGames', 'maxMonths', 'theme', 'analyzeEveryMove', 'weaknessThreshold', 'sounds'];
     for (const key of allowedSettings) if (Object.hasOwn(incomingSettings, key)) state.settings[key] = incomingSettings[key];
     state.settings = { ...DEFAULT_SETTINGS, ...state.settings };
     saveSettings();
@@ -1561,7 +1758,7 @@ function showTokenEditor() {
 }
 
 function showArchitecture() {
-  showModal(`<h2>How Postmortem works</h2><p>Chess.com and Lichess public APIs → normalized local game records → Stockfish WASM Web Worker → per-move evaluations and classifications → evidence-backed reports and validated puzzles.</p><div class="form-note">The app is a static ES-module site. IndexedDB is the primary database; localStorage holds settings, usernames/sync timestamps, active player, and optional tokens. No backend or paid service is required. See README.md and docs/ for hosting, API quirks, and verification steps.</div><div class="modal-actions"><button class="btn btn-primary" data-action="close-modal">Got it</button></div>`);
+  showModal(`<h2>How Postmortem works</h2><p>Chess.com and Lichess public APIs → normalized local game records → Stockfish WASM Web Worker → per-move evaluations and classifications → evidence-backed reports and validated puzzles.</p><div class="form-note">The modular app is a static ES-module site. IndexedDB is the primary database; localStorage holds settings, usernames/sync timestamps, active player, and optional tokens. No backend or paid service is required.</div><div class="divider"></div><h2>Raw HTML and double-click</h2><p><strong>Download raw HTML</strong> fetches the standalone <code>postmortem.html</code> file and saves it as an attachment. That file contains the app, artwork, worker, and WASM. Opening it with <code>file://</code> lets the browser parse and execute the inline classic script; no server performs the analysis. The modular ES-module version still needs HTTP. Live API imports need internet and may be limited by CORS.</p><div class="modal-actions"><button class="btn btn-secondary" data-action="download-raw-html">${icon('download')} Download raw HTML</button><button class="btn btn-primary" data-action="close-modal">Got it</button></div>`);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1584,13 +1781,32 @@ async function handleAction(action, element) {
       const current = activePlayer(); const index = state.players.findIndex((player) => player.id === current?.id); const next = state.players[(index + 1) % state.players.length]; state.activePlayerId = next.id; storageSet('postmortem.activePlayer', next.id); state.currentReport = null; state.review = null; state.puzzle = null; state.dailyPuzzle = null; state.themedPuzzle = null; render(); break;
     }
     case 'open-review': openReview(gameId); break;
-    case 'jump-ply': if (state.review && !state.review.tryBusy) { state.review.ply = clamp(Number(element.dataset.ply) || 0, 0, state.games.find((game) => game.id === state.review.gameId)?.moves?.length || 0); state.review.tryMode = false; clearTryState(state.review); state.review.selected = null; state.review.message = ''; render(); } break;
+    case 'jump-ply': setReviewPly(Number(element.dataset.ply) || 0); break;
+    case 'previous-ply': stepReviewPly(-1); break;
+    case 'next-ply': stepReviewPly(1); break;
     case 'jump-evidence': { const game = state.games.find((item) => item.id === gameId); if (game) openReview(gameId, Number(element.dataset.moveIndex) || 0); break; }
     case 'open-report-game': { const game = state.games.find((item) => item.id === gameId); if (game) openReview(gameId); break; }
     case 'flip-board': if (state.review) { state.review.orientation = state.review.orientation === 'white' ? 'black' : 'white'; render(); } break;
     case 'toggle-arrows': if (state.review) { state.review.showArrows = !state.review.showArrows; render(); } break;
-    case 'toggle-try': if (state.review && !state.review.tryBusy) { state.review.tryMode = !state.review.tryMode; clearTryState(state.review); state.review.selected = null; state.review.message = state.review.tryMode ? 'Try-it mode: click a legal move. Stockfish will answer and show the eval swing.' : ''; render(); } break;
-    case 'reset-review': if (state.review && !state.review.tryBusy) { state.review.ply = 0; state.review.tryMode = false; clearTryState(state.review); state.review.selected = null; state.review.message = ''; render(); } break;
+    case 'toggle-draw-arrows': if (state.review && !state.review.tryBusy) {
+      state.review.drawArrows = !state.review.drawArrows;
+      state.review.drawStart = null;
+      if (state.review.drawArrows) { state.review.tryMode = false; clearTryState(state.review); state.review.selected = null; state.review.message = 'Choose a starting square, then its destination. Yellow arrows are saved on this position.'; }
+      else state.review.message = '';
+      render();
+    } break;
+    case 'clear-custom-arrows': await clearCustomArrows(); break;
+    case 'toggle-try': if (state.review && !state.review.tryBusy) { state.review.tryMode = !state.review.tryMode; state.review.drawArrows = false; state.review.drawStart = null; clearTryState(state.review); state.review.selected = null; state.review.message = state.review.tryMode ? 'Try-it mode: click a legal move. Stockfish will answer and show the eval swing.' : ''; render(); } break;
+    case 'reset-review': {
+      const review = state.review;
+      if (review && !review.tryBusy) {
+        const alreadyAtStart = (review.ply || 0) === 0;
+        review.tryMode = false; review.drawArrows = false; review.drawStart = null;
+        clearTryState(review); review.selected = null; review.message = '';
+        if (alreadyAtStart) render(); else setReviewPly(0);
+      }
+      break;
+    }
     case 'analyze-game': { const game = state.games.find((item) => item.id === gameId); if (!game || game.playerId !== activePlayer()?.id) { toast('That game is not in the active player’s library.', 'error'); break; } await analyzeGame(game, { resume: ['paused', 'analyzing'].includes(analysisFor(game.id)?.status) }); break; }
     case 'analyze-recent': await analyzeRecent(); break;
     case 'pause-analysis': { const job = state.analysisJobs.get(gameId); if (job) { job.cancelled = true; job.description = 'Stopping Stockfish and saving partial results…'; engineInstance().stop(); updateJobUI(job); } break; }
@@ -1623,6 +1839,7 @@ async function handleAction(action, element) {
     case 'edit-token': showTokenEditor(); break;
     case 'clear-token': { const player = activePlayer(); if (player) { storageRemove(tokenKey(player)); toast('Lichess token removed from this browser.', 'success'); render(); } break; }
     case 'export-data': await exportAllData(); break;
+    case 'download-raw-html': await downloadRawHtml(); break;
     case 'confirm-clear': if (state.jobs.size || state.analysisJobs.size) { toast('Stop the active sync or analysis before clearing local data.', 'info', 10000); break; } showModal(`<h2>Clear everything?</h2><p>This permanently removes imported games, analyses, reports, puzzles, and local settings from this browser. This cannot be undone unless you exported a backup.</p><div class="modal-actions"><button class="btn btn-ghost" data-action="close-modal">Keep my data</button><button class="btn btn-danger" data-action="clear-all">Yes, clear local data</button></div>`); break;
     case 'clear-all': if (state.jobs.size || state.analysisJobs.size) { toast('Stop the active sync or analysis before clearing local data.', 'info', 10000); break; } await clearAllData(); break;
     case 'show-architecture': showArchitecture(); break;
@@ -1636,7 +1853,8 @@ document.addEventListener('click', (event) => {
   const square = event.target.closest('[data-action="square"]');
   if (square) {
     const board = square.closest('[data-board]')?.dataset.board;
-    if (board === 'puzzle') handlePuzzleSquare(square.dataset.square); else handleReviewSquare(square.dataset.square);
+    Promise.resolve(board === 'puzzle' ? handlePuzzleSquare(square.dataset.square) : handleReviewSquare(square.dataset.square))
+      .catch((error) => { console.error(error); toast(error.message || 'The board action failed.', 'error'); });
     return;
   }
   const action = event.target.closest('[data-action]');
@@ -1647,8 +1865,19 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[data-action="square"]')) { event.preventDefault(); event.target.click(); }
-  if (event.key === 'Escape') { closeModal(); $('#sidebar')?.classList.remove('open'); $('#mobile-overlay')?.classList.remove('visible'); }
+  const target = event.target;
+  const typing = target instanceof Element && target.matches('input, textarea, select, [contenteditable="true"]');
+  if (event.key === 'Escape') {
+    closeModal(); $('#sidebar')?.classList.remove('open'); $('#mobile-overlay')?.classList.remove('visible');
+    if (state.review?.drawArrows) { state.review.drawArrows = false; state.review.drawStart = null; state.review.message = ''; render(); }
+    return;
+  }
+  if (state.tab === 'review' && state.review && !state.review.tryBusy && !typing && !$('#modal-root').children.length && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    event.preventDefault();
+    stepReviewPly(event.key === 'ArrowLeft' ? -1 : 1);
+    return;
+  }
+  if ((event.key === 'Enter' || event.key === ' ') && target instanceof Element && target.matches('[data-action="square"]')) { event.preventDefault(); target.click(); }
 });
 
 document.addEventListener('submit', (event) => {
@@ -1702,8 +1931,11 @@ document.addEventListener('change', (event) => {
   }
   const setting = event.target.dataset.setting;
   if (setting) {
-    const value = ['depth', 'maxGames', 'maxMonths', 'weaknessThreshold'].includes(setting) ? Number(event.target.value) : event.target.value;
-    state.settings[setting] = value; saveSettings(); render();
+    const value = setting === 'sounds' ? event.target.value === 'true'
+      : ['depth', 'maxGames', 'maxMonths', 'weaknessThreshold'].includes(setting) ? Number(event.target.value) : event.target.value;
+    state.settings[setting] = value; saveSettings();
+    if (setting === 'sounds' && value) playReviewSound('arrow');
+    render();
     if (setting === 'maxGames' || setting === 'maxMonths') toast('Fetch cap saved. Sync again to apply it.', 'info');
   }
   if (event.target.id === 'import-file' && event.target.files?.[0]) importBackup(event.target.files[0]);
@@ -1734,7 +1966,7 @@ async function init() {
   try { await reloadData(); } catch (error) { memoryFallback = true; memoryWarningShown = true; toast(`IndexedDB is unavailable; using temporary in-memory storage for this tab. Export before closing. ${error.message}`, 'error', 12000); }
   const hash = location.hash.slice(1); if (TABS.some(([name]) => name === hash)) state.tab = hash;
   render();
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
+  if (!window.__POSTMORTEM_STANDALONE__ && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
   setTimeout(() => { maybeAutoSync().catch((error) => console.warn('Automatic sync failed:', error)); }, 1200);
 }
 

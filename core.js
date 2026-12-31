@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   theme: 'dark',
   analyzeEveryMove: true,
   weaknessThreshold: 3,
+  sounds: true,
 });
 
 export const PIECE_VALUES = Object.freeze({ p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 });
@@ -17,6 +18,35 @@ export const CLASSIFICATION_ORDER = Object.freeze(['Best', 'Excellent', 'Good', 
 
 export function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Return the engine result for the position currently shown in Review.
+ * evals[ply] is the position before move ply; moves[ply] is the fallback
+ * for older records that do not have a separate evals array.
+ */
+export function reviewEvalAtPly(analysis, ply) {
+  const index = Math.max(0, Number.isFinite(Number(ply)) ? Math.trunc(Number(ply)) : 0);
+  return analysis?.evals?.[index] || analysis?.moves?.[index] || null;
+}
+
+/** Validate and bound user-drawn review arrows without trusting backups. */
+export function normalizeReviewArrows(value) {
+  if (!Array.isArray(value)) return [];
+  const square = /^[a-h][1-8]$/;
+  const seen = new Set();
+  const arrows = [];
+  for (const arrow of value) {
+    const from = String(arrow?.from || '');
+    const to = String(arrow?.to || '');
+    if (!square.test(from) || !square.test(to) || from === to) continue;
+    const key = `${from}:${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    arrows.push({ from, to });
+    if (arrows.length >= 12) break;
+  }
+  return arrows;
 }
 
 export function normalizeUsername(username) {
