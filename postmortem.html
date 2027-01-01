@@ -328,16 +328,19 @@
     .review-inline-note { margin-top: 10px; }
 
     /* Review is a fixed workspace: only the analysis panel scrolls internally. */
-    .review-panel-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 7px; background: var(--panel-2); border-bottom: 1px solid var(--line-soft); }
+    .review-panel-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 7px; background: var(--panel-2); border-bottom: 1px solid var(--line-soft); }
     .review-panel-tabs button { border: 0; border-radius: 7px; padding: 9px 8px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
     .review-panel-tabs button[aria-selected="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,.08); }
     .review-panel-body { padding: 12px; overflow: auto; scrollbar-width: thin; }
     .review-panel-body > section, .review-panel-body > details { display: none; }
+    .review-side.panel-report .review-panel-body > .report-tile { display: block; }
     .review-side.panel-analysis .review-panel-body > .engine-tile,
     .review-side.panel-analysis .review-panel-body > .tactic-tile,
     .review-side.panel-analysis .review-panel-body > .tools-tile,
     .review-side.panel-analysis .review-panel-body > details.analysis-panel { display: block; }
-    .review-side.panel-moves .review-panel-body > details.moves-panel,
+    .review-side.panel-moves .review-panel-body > details.moves-panel { display: block; }
+    .review-side.panel-insights .review-panel-body > .practice-tile,
+    .review-side.panel-insights .review-panel-body > .tools-tile,
     .review-side.panel-practice .review-panel-body > .practice-tile { display: block; }
     .review-side .collapsible { display: none; }
     .review-side .collapsible > summary { cursor: default; }
@@ -350,15 +353,19 @@
     body.review-mode .review-layout { flex: 1; min-height: 0; height: auto; grid-template-columns: minmax(0, 1fr) minmax(300px, 390px); }
     body.review-mode .review-board-card { height: 100%; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 10px; }
     body.review-mode .board-with-eval { flex: 0 0 auto; min-height: 0; max-width: none; }
-    body.review-mode .board-with-eval .board-shell { flex: 0 1 auto; width: min(100%, calc(100vh - 180px)); max-width: 650px; }
+    body.review-mode .board-with-eval .board-shell { flex: 0 1 auto; width: min(100%, calc(100vh - 240px)); max-width: 650px; }
     body.review-mode .review-board-top > div { min-width: 0; }
     body.review-mode .review-board-top h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    body.review-mode .review-board-top .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    body.review-mode .board-caption { flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
+    body.review-mode .board-caption > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+    body.review-mode .board-caption > span:last-child { flex: 0 0 auto; }
     body.review-mode .eval-vertical-track { min-height: 100px; }
     body.review-mode .review-side { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); }
     body.review-mode .review-panel-body { flex: 1; height: auto; min-height: 0; }
     body.review-mode .review-panel-tabs { flex: 0 0 auto; }
     body.review-mode .review-playback { flex: 0 0 auto; margin: 0; padding: 12px; border-top: 1px solid var(--line-soft); background: var(--panel-2); }
-    body.review-mode .review-side-header { flex: 0 0 auto; border-bottom: 1px solid var(--line-soft); }
+    body.review-mode .review-side-header { flex: 0 1 auto; min-height: 0; overflow: auto; border-bottom: 1px solid var(--line-soft); }
     body.review-mode .review-side-header .page-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin: 0; padding: 12px; }
     body.review-mode .review-side-header .page-head > div:first-child { flex: 1 1 150px; min-width: 0; }
     body.review-mode .review-side-header .page-head .eyebrow { display: none; }
@@ -371,6 +378,48 @@
     .review-side.panel-moves .moves-panel > summary { display: none; }
     .review-side .move-list { max-height: none; }
     .review-side .key-moments { max-height: none; }
+
+    /* Chess.com-like Review report and move strip. */
+    body.review-mode .board[data-board="review"] { border-color: #233e68; box-shadow: 0 8px 25px rgba(0,0,0,.35); }
+    body.review-mode .board[data-board="review"] .square.light { background-color: #c5d5e9; background-image: none !important; }
+    body.review-mode .board[data-board="review"] .square.dark { background-color: #4f73a8; background-image: none !important; }
+    body.review-mode .board[data-board="review"] .square.light .coord { color: #29466f; }
+    body.review-mode .board[data-board="review"] .square.dark .coord { color: #e5efff; }
+    body.review-mode .board[data-board="review"] .square.last-move::before { background: rgba(255,184,107,.35); }
+    body.review-mode .review-board-top { margin-bottom: 8px; }
+    body.review-mode .board-caption { margin-top: 6px; }
+    .review-move-strip { flex: 0 0 auto; display: flex; align-items: center; gap: 5px; min-height: 46px; max-height: 46px; margin-top: 8px; padding: 4px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+    .review-move-strip.empty { color: var(--faint); font-size: 10px; justify-content: center; }
+    .review-strip-move { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 5px 7px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel-2); color: var(--muted); cursor: pointer; white-space: nowrap; }
+    .review-strip-move:hover { border-color: var(--accent); color: var(--text); }
+    .review-strip-move.current { border-color: var(--accent); background: rgba(199,243,107,.13); color: var(--accent); }
+    .review-strip-move.blunder { color: var(--red); }
+    .review-strip-move.mistake { color: var(--orange); }
+    .review-strip-move.inaccuracy { color: #e4c76b; }
+    .strip-move-number { color: var(--faint); font: 9px ui-monospace, monospace; }
+    .strip-move-san { font: 700 11px ui-monospace, monospace; }
+    .strip-class-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+    .strip-class-dot.blunder { background: var(--red); }
+    .strip-class-dot.mistake { background: var(--orange); }
+    .strip-class-dot.inaccuracy { background: #e4c76b; }
+    .review-rating-baseline { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 10px; margin-bottom: 12px; color: var(--muted); font-size: 10px; }
+    .review-metric-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .review-metric { min-width: 0; padding: 12px 10px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--bg-deep); }
+    .review-metric > span { display: block; color: var(--muted); font-size: 10px; line-height: 1.3; }
+    .review-metric strong { display: block; margin: 7px 0 5px; font: 800 25px/1 ui-monospace, monospace; letter-spacing: -.05em; }
+    .review-metric small { display: block; color: var(--faint); font-size: 9px; line-height: 1.4; }
+    .accuracy-metric strong { color: var(--accent); }
+    .rating-metric strong { color: var(--blue); }
+    .review-classification-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; margin-top: 13px; }
+    .review-classification-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
+    .review-classification-row strong { color: var(--text); font: 700 11px ui-monospace, monospace; }
+    .classification-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .classification-dot.red { background: var(--red); }
+    .classification-dot.orange { background: var(--orange); }
+    .classification-dot.green { background: var(--green); }
+    .review-playback { gap: 6px !important; }
+    .review-playback .pill { min-width: 70px; }
+    .review-playback-button { min-width: 32px; padding-left: 8px; padding-right: 8px; }
 
     .move-list { max-height: 350px; overflow: auto; border: 1px solid var(--line-soft); border-radius: 10px; }
     .move-row { display: grid; grid-template-columns: 35px 1fr 1fr; gap: 5px; align-items: center; padding: 5px 8px; border-bottom: 1px solid var(--line-soft); font-size: 11px; }
@@ -4865,6 +4914,39 @@ ${movetext.trim()}
   function analysisBlunders(analysis, playerColor) {
     return (analysis?.moves || []).filter((move) => playerColor && move.color === playerColor && ["Mistake", "Blunder"].includes(move.classification)).length;
   }
+  function gameAccuracy(analysis, playerColor) {
+    const acpl = analysisAcpl(analysis, playerColor);
+    if (acpl == null || !Number.isFinite(acpl)) return null;
+    const normalizedAcpl = Math.max(0, acpl);
+    return Math.round(100 / (1 + (normalizedAcpl / 100) ** 2) * 10) / 10;
+  }
+  function estimateGameRating(accuracy, baselineRating) {
+    if (accuracy == null || accuracy === "" || baselineRating == null || baselineRating === "") return null;
+    const score = Number(accuracy);
+    const baseline = Number(baselineRating);
+    if (!Number.isFinite(score) || !Number.isFinite(baseline) || baseline <= 0 || score < 0 || score > 100) return null;
+    const expectedScore = clamp(score / 100, 0.05, 0.95);
+    const estimate = baseline - 400 * Math.log10((1 - expectedScore) / expectedScore);
+    return Math.round(clamp(estimate, 100, 3e3));
+  }
+  function gameReviewMetrics(analysis, game) {
+    const playerColor = game?.playerColor;
+    const playerMoves = (analysis?.moves || []).filter((move) => playerColor && move.color === playerColor);
+    const classificationCounts = {};
+    for (const move of playerMoves) {
+      const label = move.classification || "Unclassified";
+      classificationCounts[label] = (classificationCounts[label] || 0) + 1;
+    }
+    const acpl = analysisAcpl(analysis, playerColor);
+    const accuracy = gameAccuracy(analysis, playerColor);
+    return {
+      acpl,
+      accuracy,
+      estimatedElo: estimateGameRating(accuracy, game?.playerRating),
+      classificationCounts,
+      playerMoves: playerMoves.length
+    };
+  }
   function filterGames(games, filters = {}) {
     return games.filter((game) => {
       if (filters.playerId && game.playerId !== filters.playerId) return false;
@@ -5630,7 +5712,7 @@ ${movetext.trim()}
     gamesFilters: { search: "", color: "", timeControl: "", result: "" },
     reportFilters: { from: "", to: "", color: "", timeControl: "" },
     review: null,
-    reviewPanel: "moves",
+    reviewPanel: "report",
     puzzle: null,
     dailyPuzzle: null,
     themedPuzzle: null,
@@ -5975,6 +6057,8 @@ ${movetext.trim()}
       searchRenderTimer = null;
     }
     if (!TABS.some(([name]) => name === tab)) tab = "dashboard";
+    const previousTab = state.tab;
+    if (tab === "review" && previousTab !== "review") state.reviewPanel = "report";
     state.tab = tab;
     if (location.hash !== `#${tab}`) history.replaceState(null, "", `#${tab}`);
     $("#sidebar").classList.remove("open");
@@ -7294,7 +7378,7 @@ ${movetext.trim()}
     const current = state.review && state.games.find((item) => item.id === state.review.gameId && item.playerId === activePlayer()?.id);
     if (current) return;
     const game = sortedGames(playerGames())[0] || null;
-    if (game) state.reviewPanel = "moves";
+    if (game) state.reviewPanel = "report";
     state.review = game ? createReviewState(game) : null;
   }
   function openReview(gameId, moveIndex = null) {
@@ -7303,7 +7387,7 @@ ${movetext.trim()}
       toast("That game is not in the active player\u2019s library. Switch players or sync it first.", "error");
       return;
     }
-    state.reviewPanel = "moves";
+    state.reviewPanel = "report";
     state.review = createReviewState(game, moveIndex);
     state.tab = "review";
     history.replaceState(null, "", "#review");
@@ -7342,10 +7426,12 @@ ${movetext.trim()}
   }
   function renderReview() {
     const game = state.games.find((item) => item.id === state.review?.gameId);
-    if (!game || game.playerId !== activePlayer()?.id) return pageHead("Postmortem mode", "Review a game", "Choose a game from your library to inspect its moves and engine analysis.") + `<div class="card">${emptyState("review", "No game selected", "Import a game or sync an account. Your board and move list will appear here automatically.", `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
+    if (!game || game.playerId !== activePlayer()?.id) return pageHead("Postmortem mode", "Review a game", "Review opens your most recent imported game automatically. Import or sync a game to begin.") + `<div class="card">${emptyState("review", "No game selected", "Import a game or sync an account. Your board and move list will appear here automatically.", `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
     const analysis = analysisFor(game.id);
     const chess = reviewChess();
     if (!chess) return pageHead("Postmortem mode", "Review unavailable", "This game has no readable position.") + `<div class="card">${emptyState("review", "Position unavailable", game.parseError || "The imported record could not be replayed.")}</div>`;
+    const reviewPanel = state.reviewPanel === "practice" ? "insights" : ["report", "moves", "analysis", "insights"].includes(state.reviewPanel) ? state.reviewPanel : "report";
+    state.reviewPanel = reviewPanel;
     const ply = state.review.ply || 0;
     const tryMode = state.review.tryMode;
     const currentMove = !tryMode && ply > 0 ? game.moves?.[ply - 1] : null;
@@ -7382,21 +7468,41 @@ ${movetext.trim()}
     const engineDepth = analysis?.depth ? `<span class="pill pill-green">depth ${escapeHtml(analysis.depth)}</span>` : "";
     const classificationPill = currentAnalysis?.classification ? `<span class="pill ${["Blunder"].includes(currentAnalysis.classification) ? "pill-red" : ["Mistake", "Inaccuracy"].includes(currentAnalysis.classification) ? "pill-orange" : "pill-green"}">${escapeHtml(currentAnalysis.classification)}</span>` : "";
     const keyMomentsHtml = keyMoments.length ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === "Blunder" ? "pill-red" : "pill-orange"}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === "b" ? "\u2026" : "."} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` \xB7 best ${escapeHtml(move.bestSan)}` : ""}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join("")}</div>` : emptyState("target", analysis ? "No major mistakes classified" : "Analyze to reveal key moments", analysis ? "This game has no mistake or blunder classifications at the current thresholds." : "Run Stockfish to classify the game\u2019s critical moments.");
+    const metrics = gameReviewMetrics(analysis, game);
+    const classificationOrder = ["Brilliant", "Best", "Excellent", "Good", "Book", "Inaccuracy", "Mistake", "Blunder", "Unclassified"];
+    const classificationRows = classificationOrder.filter((label) => metrics.classificationCounts[label]).map((label) => {
+      const tone = ["Blunder", "Mistake"].includes(label) ? "red" : ["Inaccuracy", "Good"].includes(label) ? "orange" : "green";
+      return `<div class="review-classification-row"><span class="classification-dot ${tone}"></span><span>${escapeHtml(label)}</span><strong>${metrics.classificationCounts[label]}</strong></div>`;
+    }).join("");
+    const accuracyValue = metrics.accuracy == null ? "\u2014" : `${metrics.accuracy.toFixed(1)}%`;
+    const eloValue = metrics.estimatedElo == null ? "\u2014" : `~${metrics.estimatedElo}`;
+    const reportTile = `<section class="card review-tile report-tile report-panel">
+    <div class="tile-heading"><div><div class="eyebrow">Game report</div><h2 class="card-title">How accurate was this game?</h2></div><span class="pill ${isCompleteAnalysis(analysis) ? "pill-green" : "pill-orange"}">${isCompleteAnalysis(analysis) ? "Analyzed" : analysis?.moves?.length ? "Partial" : "Not analyzed"}</span></div>
+    <div class="review-rating-baseline"><span>${escapeHtml(activePlayer()?.username || "You")} \xB7 ${escapeHtml(game.playerRating || "\u2014")}</span><span>${escapeHtml(game.opponent || "Opponent")} \xB7 ${escapeHtml(game.opponentRating || "\u2014")}</span></div>
+    <div class="review-metric-grid">
+      <div class="review-metric accuracy-metric"><span>Accuracy estimate</span><strong>${accuracyValue}</strong><small>${metrics.acpl == null ? "Run Stockfish to calculate" : `ACPL ${Math.round(metrics.acpl)} cp`}</small></div>
+      <div class="review-metric rating-metric"><span>Estimated Elo</span><strong>${eloValue}</strong><small>${game.playerRating ? `anchored to ${escapeHtml(game.playerRating)}` : "saved player rating needed"}</small></div>
+    </div>
+    <div class="review-classification-list">${classificationRows || '<p class="tile-empty">Analyze your moves to see Best, Inaccuracy, Mistake, and Blunder counts.</p>'}</div>
+    <p class="tile-hint">Accuracy is a rough ACPL-based estimate, not an official score. Elo is a rough estimate anchored to the saved player rating, not a rating history.</p>
+  </section>`;
     const reviewHeader = pageHead("Postmortem mode", `${game.opponent || "Imported game"}`, `${colorName(game.playerColor)} \xB7 ${resultLabel(game.resultForPlayer)} \xB7 ${formatDate(game.date)} \xB7 ${game.timeControlLabel || "Time control unknown"}`, actions);
     const reviewNotices = `${renderAnalysisJobs(game.playerId)}${analysis?.reuseSource ? `<div class="form-success">Saved review reused from ${analysis.reuseSource === "shared" ? "the shared Render service" : "this device"}; no new Stockfish analysis was run for this import.</div>` : ""}${state.review.tryBusy ? '<div class="form-note review-inline-note">Stockfish is choosing a response in the Web Worker\u2026</div>' : ""}${state.review.message ? `<div class="form-note review-inline-note" style="color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ""}`;
     return `<div class="review-layout">
       <section class="card review-board-card">
         <div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || "Game review")}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line \xB7 ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? "" : "s"}` : `Ply ${ply} / ${game.moves?.length || 0}`} \xB7 ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">\u21C4</button></div>
         <div class="board-with-eval"><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows })}</div>${verticalEvalBar(whiteCp, whiteWin)}</div>
+        ${renderReviewMoveStrip(game, analysis, ply)}
         <div class="board-caption"><span>${tryMode ? "Try-it: click to play \xB7 right-drag to annotate \xB7 left-click to clear" : "Right-drag to draw a yellow arrow \xB7 left-click to clear"}</span><span>${tryMode ? "Try-it mode is on" : "\u2190 previous \xB7 next \u2192"}</span></div>
       </section>
-      <aside class="review-side panel-${state.reviewPanel || "moves"}">
+      <aside class="review-side panel-${reviewPanel}">
         <div class="review-side-header">${reviewHeader}</div>
         <div class="review-panel-tabs" role="tablist" aria-label="Review panel">
-          ${[["moves", "Moves"], ["analysis", "Analysis"], ["practice", "Practice"]].map(([panel, label]) => `<button type="button" role="tab" aria-selected="${(state.reviewPanel || "moves") === panel}" data-action="review-panel" data-panel="${panel}">${label}</button>`).join("")}
+          ${[["report", "Report"], ["moves", "Moves"], ["analysis", "Analysis"], ["insights", "Insights"]].map(([panel, label]) => `<button type="button" role="tab" aria-selected="${reviewPanel === panel}" data-action="review-panel" data-panel="${panel}">${label}</button>`).join("")}
         </div>
         <div class="review-panel-body">
         <div class="review-notices">${reviewNotices}</div>
+        ${reportTile}
         <section class="card review-tile engine-tile">
           <div class="tile-heading"><div><div class="eyebrow">Engine</div><h2 class="card-title">Best move now</h2></div>${engineDepth}</div>
           ${currentTactical.bestMove?.san ? `<div class="best-move-san">${escapeHtml(currentTactical.bestMove.san)}</div>` : '<p class="tile-empty">No engine best move is saved for this position.</p>'}
@@ -7434,9 +7540,21 @@ ${movetext.trim()}
         <details class="card review-tile collapsible analysis-panel" open><summary><span>Key moments</span><span class="pill">${keyMoments.length}</span></summary><div class="review-tile-body">${keyMomentsHtml}</div></details>
         ${analysis?.moves?.length ? `<details class="card review-tile collapsible analysis-panel" open><summary><span>Evaluation graph</span><span class="pill">${escapeHtml(analysis.engine)}</span></summary><div class="review-tile-body">${evalGraph(analysis, game)}</div></details>` : ""}
         </div>
-        <div class="review-navigation review-playback" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? "disabled" : ""}>\u2190 Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? "disabled" : ""}>Next \u2192</button></div>
+        <div class="review-navigation review-playback" aria-label="Review position navigation"><button class="btn btn-ghost btn-small review-playback-button" data-action="jump-ply" data-ply="0" aria-label="First position" title="First position" ${ply === 0 || state.review.tryBusy ? "disabled" : ""}>\u23EE</button><button class="btn btn-secondary btn-small review-playback-button" data-action="previous-ply" aria-label="Previous move" title="Previous move" ${ply === 0 || state.review.tryBusy ? "disabled" : ""}>\u2190</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small review-playback-button" data-action="next-ply" aria-label="Next move" title="Next move" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? "disabled" : ""}>\u2192</button><button class="btn btn-ghost btn-small review-playback-button" data-action="jump-ply" data-ply="${game.moves?.length || 0}" aria-label="Last position" title="Last position" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? "disabled" : ""}>\u23ED</button></div>
       </aside>
     </div>`;
+  }
+  function renderReviewMoveStrip(game, analysis, currentPly) {
+    const moves = game.moves || [];
+    if (!moves.length) return '<div class="review-move-strip empty">No readable moves</div>';
+    return `<div class="review-move-strip" aria-label="Game moves">${moves.map((move, index) => {
+      const ply = move.ply ?? index + 1;
+      const analyzed = analysis?.moves?.[move.index ?? index];
+      const classification = analyzed?.classification || "";
+      const tone = ["Blunder"].includes(classification) ? "blunder" : ["Mistake"].includes(classification) ? "mistake" : ["Inaccuracy"].includes(classification) ? "inaccuracy" : "";
+      const title = `${move.moveNumber || Math.floor(index / 2) + 1}${move.color === "b" ? "\u2026" : "."} ${move.san}${classification ? ` \xB7 ${classification}` : ""}${analyzed?.cpLoss != null ? ` \xB7 ${analyzed.cpLoss} cp loss` : ""}`;
+      return `<button type="button" class="review-strip-move ${ply === currentPly ? "current" : ""} ${tone}" data-action="jump-ply" data-ply="${ply}" title="${attr(title)}" aria-current="${ply === currentPly ? "step" : "false"}"><span class="strip-move-number">${move.moveNumber || Math.floor(index / 2) + 1}${move.color === "b" ? "\u2026" : "."}</span><span class="strip-move-san">${escapeHtml(move.san)}</span>${tone ? `<small class="strip-class-dot ${tone}"></small>` : ""}</button>`;
+    }).join("")}</div>`;
   }
   function renderMoveList(game, analysis, currentPly) {
     const moves = game.moves || [];
@@ -8256,7 +8374,7 @@ ${clone.outerHTML}`;
         }
         break;
       case "review-panel":
-        if (["moves", "analysis", "practice"].includes(element.dataset.panel)) {
+        if (["report", "moves", "analysis", "insights"].includes(element.dataset.panel)) {
           state.reviewPanel = element.dataset.panel;
           render();
         }

@@ -5,7 +5,7 @@ import {
   cpToWinPercent, classifyMove, parsePgn, normalizeLichessGame, gameFromPgn,
   buildReport, buildWeaknesses, schedulePuzzle, parseLichessPuzzlePayload,
   annotatePgn, analysisAcpl, timeControlLabel, timeControlSeconds, detectTacticalThemes, generatePuzzles,
-  reviewEvalAtPly, normalizeReviewArrows,
+  reviewEvalAtPly, normalizeReviewArrows, gameReviewMetrics, estimateGameRating,
 } from '../core.js';
 
 const PGN = `[Event "Test"]\n[White "Alice"]\n[Black "Bob"]\n[Result "1-0"]\n[ECO "C20"]\n[Opening "King's Pawn Game"]\n\n1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0`;
@@ -214,4 +214,34 @@ test('custom Review arrows are square-safe, deduplicated, and bounded', () => {
   const arrows = squares.flatMap((from, index) => squares.slice(index + 1).map((to) => ({ from, to }))).slice(0, 20);
   assert.equal(normalizeReviewArrows(arrows).length, 12);
   assert.deepEqual(normalizeReviewArrows(null), []);
+});
+
+test('Review accuracy and rating estimates use only the imported player moves', () => {
+  const analysis = {
+    moves: [
+      { color: 'w', cpLoss: 0, classification: 'Best' },
+      { color: 'b', cpLoss: 900, classification: 'Blunder' },
+      { color: 'w', cpLoss: 100, classification: 'Inaccuracy' },
+    ],
+  };
+  const metrics = gameReviewMetrics(analysis, { playerColor: 'w', playerRating: 1500 });
+  assert.equal(metrics.acpl, 50);
+  assert.equal(metrics.accuracy, 80);
+  assert.equal(metrics.estimatedElo, 1741);
+  assert.equal(metrics.playerMoves, 2);
+  assert.deepEqual(metrics.classificationCounts, { Best: 1, Inaccuracy: 1 });
+});
+
+test('rating estimates are bounded and stay unavailable without a rating anchor', () => {
+  assert.equal(estimateGameRating(50, 1500), 1500);
+  assert.equal(estimateGameRating(20, 1500), 1259);
+  assert.equal(estimateGameRating(100, 1500), 2012);
+  assert.equal(estimateGameRating(80, null), null);
+  assert.equal(estimateGameRating(null, 1500), null);
+  const noAnalysis = gameReviewMetrics(null, { playerColor: 'w', playerRating: 1500 });
+  assert.equal(noAnalysis.accuracy, null);
+  assert.equal(noAnalysis.estimatedElo, null);
+  const metrics = gameReviewMetrics({ moves: [{ color: 'w', cpLoss: 0 }] }, { playerColor: 'w' });
+  assert.equal(metrics.accuracy, 100);
+  assert.equal(metrics.estimatedElo, null);
 });
