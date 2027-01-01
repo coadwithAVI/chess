@@ -11,6 +11,7 @@ import {
 import {
   reviewKeyForGame, reviewRecordForAnalysis, adaptReviewForGame, isCompleteAnalysis,
 } from './review.js';
+import { buildTacticalReview } from './tactics.js';
 
 const DB_NAME = 'postmortem';
 const DB_VERSION = 2;
@@ -34,7 +35,7 @@ const state = {
   jobs: new Map(), analysisJobs: new Map(), engine: null, engineTest: null,
   generatedPuzzlesLoading: false, storageEstimate: null, importBusy: false,
   sharedReviewStatus: { state: 'idle', message: 'Completed reviews can be shared with the Render service.' },
-  sharedReviewLoads: new Map(),
+  sharedReviewLoads: new Map(), similarPuzzles: [],
 };
 
 let dbPromise;
@@ -1249,17 +1250,25 @@ function reviewChess() {
   if (!state.review) return null;
   const game = state.games.find((item) => item.id === state.review.gameId);
   if (!game) return null;
-  if (state.review.tryFen) return chessFromFen(state.review.tryFen);
-  const chess = chessFromFen(game.initialFen);
-  const count = clamp(state.review.ply || 0, 0, game.moves?.length || 0);
-  for (let index = 0; index < count; index++) {
-    try { moveFromUci(chess, game.moves[index].uci); } catch { break; }
+  try {
+    if (state.review.tryFen) return chessFromFen(state.review.tryFen);
+    const chess = chessFromFen(game.initialFen);
+    const count = clamp(state.review.ply || 0, 0, game.moves?.length || 0);
+    for (let index = 0; index < count; index++) moveFromUci(chess, game.moves[index].uci);
+    return chess;
+  } catch {
+    return null;
   }
-  return chess;
 }
 
-function customArrowsFor(game, ply) {
-  return normalizeReviewArrows(game?.customArrows?.[String(ply)]);
+function arrowPositionFor(review, chess) {
+  const fen = review?.tryMode && review?.tryFen && chess ? chess.fen() : null;
+  return { fen, key: fen ? `try:${fen}` : String(review?.ply || 0) };
+}
+
+function customArrowsFor(game, ply, fen = null) {
+  const key = fen ? `try:${fen}` : String(ply);
+  return normalizeReviewArrows(game?.customArrows?.[key]);
 }
 
 function boardHtml(chess, options = {}) {
@@ -1278,7 +1287,7 @@ function boardHtml(chess, options = {}) {
   const checkSquare = chess.isCheck() ? (() => { const king = board.flat().find((piece) => piece?.type === 'k' && piece.color === chess.turn()); return king?.square; })() : null;
   const squareName = (row, col) => `${'abcdefgh'[col]}${8 - row}`;
   const boardType = options.boardType || 'review';
-  let html = `<div class="board ${options.arrowDrawMode ? 'arrow-drawing' : ''}" data-board="${attr(boardType)}" role="group" aria-label="Chess board, ${orientation} orientation">`;
+  let html = `<div class="board" data-board="${attr(boardType)}" role="group" aria-label="Chess board, ${orientation} orientation">`;
   const displayPositions = new Map();
   rows.forEach((row, displayRow) => cols.forEach((col, displayCol) => {
     const square = squareName(row, col); displayPositions.set(square, { x: displayCol, y: displayRow });
@@ -1290,7 +1299,6 @@ function boardHtml(chess, options = {}) {
     if (captureTargets.has(square)) classes.push('capture');
     if (lastMove && (lastMove.from === square || lastMove.to === square)) classes.push('last-move');
     if (checkSquare === square) classes.push('check');
-    if (options.arrowDrawMode && options.drawStart === square) classes.push('arrow-start');
     const label = `${square}${piece ? `, ${piece.color === 'w' ? 'white' : 'black'} ${piece.type}` : ', empty'}`;
     const wood = WOOD_URLS[squareType];
     html += `<div class="${classes.join(' ')}" style="background-image:url('${wood}')" data-action="square" data-square="${square}" role="button" tabindex="0" aria-label="${attr(label)}">`;
@@ -1368,7 +1376,7 @@ function setReviewPly(nextPly, { sound = true } = {}) {
   review.ply = next;
   review.tryMode = false;
   clearTryState(review);
-  review.selected = null; review.drawStart = null; review.drawArrows = false; review.message = '';
+  review.selected = null; review.message = '';
   if (sound) playReviewSound('move');
   render();
 }
@@ -1380,11 +1388,13 @@ function stepReviewPly(delta) {
 async function addCustomArrow(from, to) {
   const review = state.review;
   const game = state.games.find((item) => item.id === review?.gameId);
-  if (!review || !game || review.tryMode || review.tryBusy) return;
+  const chess = reviewChess();
+  if (!review || !game || !chess || review.tryBusy) return;
+  const { key, fen } = arrowPositionFor(review, chess);
   if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to) || from === to) {
     review.message = 'Choose two different squares for the yellow arrow.'; render(); return;
   }
-  const existing = customArrowsFor(game, review.ply);
+  const existing = customArrowsFor(game, review.ply, fen);
   if (existing.some((arrow) => arrow.from === from && arrow.to === to)) {
     review.message = 'That yellow arrow is already on this position.'; render(); return;
   }
@@ -1393,13 +1403,12 @@ async function addCustomArrow(from, to) {
   }
   const updatedGame = {
     ...game,
-    customArrows: { ...(game.customArrows || {}), [String(review.ply)]: [...existing, { from, to }] },
+    customArrows: { ...(game.customArrows || {}), [key]: [...existing, { from, to }] },
   };
   try {
     await dbPut('games', updatedGame);
     state.games = state.games.map((item) => item.id === game.id ? updatedGame : item);
-    review.drawStart = null;
-    review.message = `Yellow arrow ${from} → ${to} saved for this position.`;
+    review.message = `Yellow arrow ${from} → ${to} saved for this ${fen ? 'Try-it' : 'game'} position.`;
     playReviewSound('arrow');
   } catch (error) {
     review.message = `Could not save the yellow arrow: ${error.message}`;
@@ -1411,14 +1420,16 @@ async function addCustomArrow(from, to) {
 async function clearCustomArrows() {
   const review = state.review;
   const game = state.games.find((item) => item.id === review?.gameId);
-  if (!review || !game) return;
+  const chess = reviewChess();
+  if (!review || !game || !chess || review.tryBusy) return;
+  const { key } = arrowPositionFor(review, chess);
   const customArrows = { ...(game.customArrows || {}) };
-  delete customArrows[String(review.ply)];
+  delete customArrows[key];
   const updatedGame = { ...game, customArrows };
   try {
     await dbPut('games', updatedGame);
     state.games = state.games.map((item) => item.id === game.id ? updatedGame : item);
-    review.drawStart = null; review.message = 'Yellow arrows cleared for this position.';
+    review.message = 'Yellow arrows cleared for this position.';
     playReviewSound('move');
   } catch (error) { toast(`Could not clear arrows: ${error.message}`, 'error', 10000); }
   render();
@@ -1426,7 +1437,7 @@ async function clearCustomArrows() {
 
 function clearTryState(review) {
   if (!review) return;
-  Object.assign(review, { tryFen: null, tryBasePly: review.ply || 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null, tryBeforeCp: null, tryAfterCp: null, tryBusy: false, drawStart: null });
+  Object.assign(review, { tryFen: null, tryBasePly: review.ply || 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null, tryBeforeCp: null, tryAfterCp: null, tryBusy: false });
 }
 
 function openReview(gameId, moveIndex = null) {
@@ -1437,7 +1448,7 @@ function openReview(gameId, moveIndex = null) {
     orientation: game.playerColor === 'b' ? 'black' : 'white', selected: null, tryMode: false,
     tryFen: null, tryBasePly: 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null,
     tryBeforeCp: null, tryAfterCp: null, tryBusy: false,
-    showArrows: true, drawArrows: false, drawStart: null, message: '',
+    showArrows: true, message: '',
   };
   state.tab = 'review'; history.replaceState(null, '', '#review'); render();
   ensureSharedAnalyses([game], { notify: true }).catch((error) => {
@@ -1453,15 +1464,45 @@ function moveCommentary(move) {
   return `${move.classification}${themes ? ` · ${themes}` : ''}: ${move.san}${move.bestSan ? ` — best ${move.bestSan}` : ''}.`;
 }
 
+function verticalEvalBar(whiteCp, whiteWin) {
+  const available = Number.isFinite(whiteCp) && Number.isFinite(whiteWin);
+  const percentage = available ? clamp(whiteWin, 0, 100) : 0;
+  const label = available ? `White evaluation ${formatCp(whiteCp)}` : 'Evaluation unavailable';
+  return `<div class="eval-bar-vertical" role="img" aria-label="${attr(label)}" title="${attr(label)}"><span class="eval-vertical-label">Black</span><div class="eval-vertical-track ${available ? '' : 'unavailable'}"><div class="eval-vertical-white" style="height:${percentage}%"></div></div><span class="eval-vertical-label">White</span><span class="eval-number">${available ? formatCp(whiteCp) : '—'}</span></div>`;
+}
+
+function tacticalLineHtml(line) {
+  if (!line?.length) return '';
+  return `<div class="tactical-line">${line.map((move) => `<span class="tactical-move ${move.captured ? 'capture' : ''}" title="${attr(move.captured ? `${move.san} captures on ${move.targetSquare || move.to}` : move.san)}"><small>${escapeHtml(move.label)}</small> ${escapeHtml(move.san)}</span>`).join('')}</div>`;
+}
+
+function similarPuzzlesForReview(game, tactical, currentTactical, currentMove) {
+  const player = activePlayer();
+  if (!player) return [];
+  const games = playerGames(player);
+  const analyses = Object.fromEntries(games.map((item) => [item.id, state.analyses[item.id]]).filter(([, value]) => value));
+  const themes = new Set([...(tactical?.themes || []), ...(currentTactical?.themes || [])]);
+  if (!themes.size) return [];
+  const matches = generatePuzzles(games, analyses).filter((puzzle) => (
+    [...themes].some((theme) => puzzle.theme === theme || puzzle.themes?.includes(theme))
+  ));
+  const different = matches.filter((puzzle) => puzzle.fen !== currentMove?.before);
+  // A single analyzed game often has only the current position. Offer that
+  // validated practice position rather than hiding the only useful match;
+  // when other matches exist, keep the tile strictly about similar positions.
+  return (different.length ? different : matches).slice(0, 3);
+}
+
 function renderReview() {
   const game = state.games.find((item) => item.id === state.review?.gameId);
   if (!game || game.playerId !== activePlayer()?.id) return pageHead('Postmortem mode', 'Review a game', 'Choose a game from your library to inspect its moves and engine analysis.') + `<div class="card">${emptyState('review', 'No game selected', 'Open any imported game from the Games tab. Your board and move list will appear here.', `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
   const analysis = analysisFor(game.id);
   const chess = reviewChess();
+  if (!chess) return pageHead('Postmortem mode', 'Review unavailable', 'This game has no readable position.') + `<div class="card">${emptyState('review', 'Position unavailable', game.parseError || 'The imported record could not be replayed.')}</div>`;
   const ply = state.review.ply || 0;
   const tryMode = state.review.tryMode;
-  const currentMove = ply > 0 ? game.moves?.[ply - 1] : null;
-  const currentAnalysis = ply > 0 ? analysis?.moves?.[ply - 1] : null;
+  const currentMove = !tryMode && ply > 0 ? game.moves?.[ply - 1] : null;
+  const currentAnalysis = !tryMode && ply > 0 ? analysis?.moves?.[ply - 1] : null;
   const currentEval = reviewEvalAtPly(analysis, ply) || currentAnalysis;
   let whiteCp = null;
   if (state.review.tryEval) {
@@ -1474,27 +1515,77 @@ function renderReview() {
   const whiteWin = whiteCp == null ? 50 : cpToWinPercent(whiteCp);
   const keyMoments = (analysis?.moves || []).filter((move) => ['Mistake', 'Blunder'].includes(move.classification) || move.missedWin);
   const positionEval = tryMode ? null : reviewEvalAtPly(analysis, ply);
+  const beforeEval = ply > 0 ? (analysis?.evals?.[ply - 1] || analysis?.moves?.[ply - 1] || null) : positionEval;
+  const tactical = buildTacticalReview({ fen: chess.fen(), playedMove: currentMove, playedAnalysis: currentAnalysis, positionEval, beforeEval });
+  const currentTactical = buildTacticalReview({ fen: chess.fen(), positionEval, beforeEval: positionEval });
+  const canReviewMove = Boolean(currentMove && currentAnalysis);
+  const similarPuzzles = canReviewMove ? similarPuzzlesForReview(game, tactical, currentTactical, currentMove) : [];
+  state.similarPuzzles = similarPuzzles;
+  const onlyCurrentMatch = similarPuzzles.length > 0 && similarPuzzles.every((puzzle) => puzzle.fen === currentMove?.before);
+  const practiceThemes = canReviewMove ? [...new Set([...(tactical.themes || []), ...(currentTactical.themes || [])])] : [];
   const enginePv = Array.isArray(positionEval?.pv) && positionEval.pv.length
     ? positionEval.pv
     : Array.isArray(positionEval?.bestLineUci) && positionEval.bestLineUci.length
       ? positionEval.bestLineUci
       : positionEval?.bestMove ? [positionEval.bestMove] : [];
-  const engineBestUci = positionEval?.bestMove || positionEval?.bestUci || enginePv[0] || '';
-  const engineLine = enginePv.length ? pvToSan(chess.fen(), enginePv) : { san: [], uci: [] };
-  const engineMove = positionEval ? {
-    bestMove: engineBestUci,
-    bestSan: engineLine.san[0] || positionEval.bestSan || '',
-    bestLine: engineLine.san.length ? engineLine.san : positionEval.bestLine || [],
-  } : null;
+  const engineBestUci = positionEval?.bestMove || positionEval?.bestUci || enginePv[0] || currentTactical.bestMove?.uci || '';
   const lastMove = tryMode && state.review.tryLastMove ? state.review.tryLastMove : currentMove ? { from: currentMove.from, to: currentMove.to } : null;
   const arrow = !tryMode && state.review.showArrows && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(engineBestUci) ? { from: engineBestUci.slice(0, 2), to: engineBestUci.slice(2, 4) } : null;
-  const customArrows = !tryMode ? customArrowsFor(game, ply) : [];
+  const { fen: arrowFen } = arrowPositionFor(state.review, chess);
+  const customArrows = customArrowsFor(game, ply, arrowFen);
   const analysisRunning = state.analysisJobs.has(game.id);
-  const actions = `<button class="btn btn-secondary" data-action="toggle-arrows" aria-pressed="${state.review.showArrows}">${state.review.showArrows ? 'Hide' : 'Show'} best move arrow</button><button class="btn btn-primary" data-action="analyze-game" data-game-id="${attr(game.id)}" ${analysisRunning ? 'disabled' : ''}>${analysisRunning ? 'Analysis running…' : analysis?.status === 'complete' ? 'Re-analyze' : ['paused', 'analyzing'].includes(analysis?.status) ? 'Resume analysis' : 'Analyze with Stockfish'}</button>`;
+  const actions = `<button class="btn btn-primary" data-action="analyze-game" data-game-id="${attr(game.id)}" ${analysisRunning ? 'disabled' : ''}>${analysisRunning ? 'Analysis running…' : analysis?.status === 'complete' ? 'Re-analyze' : ['paused', 'analyzing'].includes(analysis?.status) ? 'Resume analysis' : 'Analyze with Stockfish'}</button>`;
+  const engineDepth = analysis?.depth ? `<span class="pill pill-green">depth ${escapeHtml(analysis.depth)}</span>` : '';
+  const classificationPill = currentAnalysis?.classification ? `<span class="pill ${['Blunder'].includes(currentAnalysis.classification) ? 'pill-red' : ['Mistake', 'Inaccuracy'].includes(currentAnalysis.classification) ? 'pill-orange' : 'pill-green'}">${escapeHtml(currentAnalysis.classification)}</span>` : '';
+  const keyMomentsHtml = keyMoments.length
+    ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>`
+    : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.');
   return `${pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions)}${renderAnalysisJobs(game.playerId)}${analysis?.reuseSource ? `<div class="form-success" style="margin-bottom:16px">Saved review reused from ${analysis.reuseSource === 'shared' ? 'the shared Render service' : 'this device'}; no new Stockfish analysis was run for this import.</div>` : ''}
-    <div class="review-layout"><section class="card review-board-card"><div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows, arrowDrawMode: state.review.drawArrows, drawStart: state.review.drawStart })}</div><div class="board-caption"><span>${state.review.drawArrows ? (state.review.drawStart ? `Draw mode: choose the destination for ${state.review.drawStart}` : 'Draw mode: choose the starting square') : 'Click a square to inspect legal moves'}</span><span>${state.review.tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div><div class="review-navigation" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div><div class="eval-bar-wrap"><span class="tiny muted">White</span><div class="eval-bar"><div class="eval-bar-white" style="width:${whiteWin}%"></div><div class="eval-bar-black"></div></div><span class="eval-number">${whiteCp == null ? '—' : formatCp(whiteCp)}</span><span class="tiny muted">Black</span></div>${state.review.tryBusy ? '<div class="form-note" style="margin-top:13px">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note" style="margin-top:13px;color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}<div class="row" style="margin-top:15px;flex-wrap:wrap"><button class="btn ${state.review.tryMode ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-try" ${state.review.tryBusy ? 'disabled' : ''}>${icon('play')} ${state.review.tryMode ? 'Exit try-it mode' : 'Try a move'}</button><button class="btn ${state.review.drawArrows ? 'btn-primary' : 'btn-secondary'} btn-small" data-action="toggle-draw-arrows" aria-pressed="${state.review.drawArrows}" ${state.review.tryBusy ? 'disabled' : ''}>${state.review.drawArrows ? 'Done drawing' : 'Draw yellow arrows'}</button><button class="btn btn-ghost btn-small" data-action="clear-custom-arrows" ${customArrows.length ? '' : 'disabled'}>Clear yellow</button><button class="btn btn-ghost btn-small" data-action="reset-review">Reset position</button><button class="btn btn-ghost btn-small" data-action="export-pgn" data-game-id="${attr(game.id)}">${icon('download')} Annotated PGN</button>${game.url ? `<a class="btn btn-ghost btn-small" href="${attr(safeUrl(game.url))}" target="_blank" rel="noreferrer">Original game ${icon('external')}</a>` : ''}</div></section>
-    <aside class="review-side"><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Moves</h2><p class="card-subtitle">Select any ply to jump</p></div><span class="pill">${game.moves?.length || 0} plies</span></div>${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Key moments</h2><p class="card-subtitle">Mistakes, blunders, missed wins</p></div></div>${keyMoments.length ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>` : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.')}</div><div class="card card-pad"><div class="card-head"><div><h2 class="card-title">Engine line</h2><p class="card-subtitle">${analysis ? escapeHtml(analysis.engine) : 'No analysis yet'}</p></div>${analysis ? `<span class="pill pill-green">depth ${analysis.depth}</span>` : ''}</div>${engineMove ? `<div class="engine-line">${engineMove.bestSan ? `<span>Best:</span> ${escapeHtml(engineMove.bestSan)}<br>` : ''}${engineMove.bestLine?.length ? `<span>Line:</span> ${escapeHtml(engineMove.bestLine.join(' '))}` : '<span>No principal variation returned for this position.</span>'}</div>` : emptyState('engine', 'Engine line unavailable', 'Analyze this game to populate best moves and principal variations.')}</div></aside></div>
-    ${analysis?.moves?.length ? `<div class="card card-pad" style="margin-top:18px"><div class="card-head"><div><h2 class="card-title">Evaluation graph</h2><p class="card-subtitle">Win percentage from the player’s perspective · click a point to jump</p></div><span class="pill">${escapeHtml(analysis.engine)}</span></div>${evalGraph(analysis, game)}</div>` : ''}`;
+    <div class="review-layout">
+      <section class="card review-board-card">
+        <div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div>
+        <div class="board-with-eval"><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows })}</div>${verticalEvalBar(whiteCp, whiteWin)}</div>
+        <div class="board-caption"><span>${tryMode ? 'Try-it: click to play · drag to annotate' : 'Drag between squares to draw a yellow arrow · click to inspect'}</span><span>${tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div>
+        <div class="review-navigation" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div>
+        ${state.review.tryBusy ? '<div class="form-note review-inline-note">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note review-inline-note" style="color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}
+      </section>
+      <aside class="review-side">
+        <section class="card review-tile engine-tile">
+          <div class="tile-heading"><div><div class="eyebrow">Engine</div><h2 class="card-title">Best move now</h2></div>${engineDepth}</div>
+          ${currentTactical.bestMove?.san ? `<div class="best-move-san">${escapeHtml(currentTactical.bestMove.san)}</div>` : '<p class="tile-empty">No engine best move is saved for this position.</p>'}
+          ${currentTactical.bestLineText ? `<div class="engine-line"><span>Line:</span> ${escapeHtml(currentTactical.bestLineText)}</div>${!currentTactical.bestLineVerified ? `<p class="tile-hint">${currentTactical.bestLineTruncated ? 'Saved line is truncated to the first 8 plies and may be incomplete.' : 'Saved line shown; its UCI moves could not be fully replayed.'}</p>` : ''}` : '<p class="tile-hint">Analyze this position to populate a principal variation.</p>'}
+          <p class="tile-explanation">${escapeHtml(currentTactical.bestIdea)}</p>
+          ${currentTactical.captureLine.length ? `<div class="capture-preview"><span class="tile-label">Capture in the engine line</span>${tacticalLineHtml(currentTactical.captureLine)}</div>` : ''}
+        </section>
+        <section class="card review-tile tactic-tile">
+          <div class="tile-heading"><div><div class="eyebrow">Move review</div><h2 class="card-title">${currentMove ? `Why ${escapeHtml(currentMove.san)}?` : 'Why this move?'}</h2></div>${classificationPill}</div>
+          ${currentMove && currentAnalysis ? `<p class="tile-explanation">${escapeHtml(tactical.explanation)}</p>` : '<p class="tile-empty">Select a played move with saved analysis to see its tactical explanation.</p>'}
+          ${canReviewMove && tactical.playedCaptureLine.length ? `<div class="capture-box played-capture"><span class="tile-label">Played capture · verified legal move</span>${tacticalLineHtml(tactical.playedCaptureLine)}</div>` : ''}
+          ${canReviewMove && tactical.captureLine.length ? `<div class="capture-box"><span class="tile-label">${tactical.captureSource === 'legal' ? 'Legal capture available · not engine-backed' : tactical.afterLineVerified ? 'Engine response · verified move order' : 'Saved engine response · partial replay'}</span>${tacticalLineHtml(tactical.captureLine)}</div>` : ''}
+          ${canReviewMove && tactical.captureSource === 'engine' && tactical.afterLine.length && !tactical.afterLineVerified ? '<p class="tile-hint">The saved response line is incomplete after the displayed capture.</p>' : ''}
+        </section>
+        <section class="card review-tile practice-tile">
+          <div class="tile-heading"><div><div class="eyebrow">Train the pattern</div><h2 class="card-title">Practice similar</h2></div><span class="pill">${similarPuzzles.length}</span></div>
+          <p class="tile-hint">${practiceThemes.length ? `Validated positions from your analyzed games matching ${escapeHtml(practiceThemes.slice(0, 3).join(', '))}.${onlyCurrentMatch ? ' The current position is shown because no different match is saved yet.' : ''}` : currentMove ? 'Select a tactical move with saved analysis to find matching validated positions.' : 'Select a played move with saved analysis to find matching validated positions.'}</p>
+          ${similarPuzzles.length ? `<div class="similar-puzzle-list">${similarPuzzles.map((puzzle) => `<button class="similar-puzzle" data-action="open-similar-puzzle" data-puzzle-id="${attr(puzzle.id)}"><span>${escapeHtml(puzzle.theme)}</span><small>${puzzle.fen === currentMove?.before ? 'This position · ' : ''}Move ${escapeHtml(puzzle.moveNumber || '—')}${puzzle.rating ? ` · game rating ${escapeHtml(puzzle.rating)}` : ''}</small></button>`).join('')}</div>` : '<p class="tile-empty">No matching validated puzzle yet. Analyze more real games with this pattern.</p>'}
+        </section>
+        <section class="card review-tile tools-tile">
+          <div class="tile-heading"><div><div class="eyebrow">Board tools</div><h2 class="card-title">Review tools</h2></div></div>
+          <div class="review-tool-grid">
+            <button class="btn btn-secondary btn-small" data-action="toggle-try" ${state.review.tryBusy ? 'disabled' : ''}>${icon('play')} ${tryMode ? 'Exit try-it' : 'Try a move'}</button>
+            <button class="btn btn-secondary btn-small" data-action="toggle-arrows" aria-pressed="${state.review.showArrows}">${state.review.showArrows ? 'Hide' : 'Show'} best arrow</button>
+            <button class="btn btn-ghost btn-small" data-action="clear-custom-arrows" ${customArrows.length ? '' : 'disabled'}>Clear yellow</button>
+            <button class="btn btn-ghost btn-small" data-action="reset-review">Reset position</button>
+            <button class="btn btn-ghost btn-small" data-action="export-pgn" data-game-id="${attr(game.id)}">${icon('download')} Annotated PGN</button>
+            ${game.url ? `<a class="btn btn-ghost btn-small" href="${attr(safeUrl(game.url))}" target="_blank" rel="noreferrer">Original game ${icon('external')}</a>` : ''}
+          </div>
+          <p class="tile-hint">Yellow arrows are always available: drag from one square to another. No draw-mode toggle is needed.</p>
+        </section>
+        <details class="card review-tile collapsible"><summary><span>Moves</span><span class="pill">${game.moves?.length || 0} plies</span></summary><div class="review-tile-body">${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div></details>
+        <details class="card review-tile collapsible"><summary><span>Key moments</span><span class="pill">${keyMoments.length}</span></summary><div class="review-tile-body">${keyMomentsHtml}</div></details>
+        ${analysis?.moves?.length ? `<details class="card review-tile collapsible"><summary><span>Evaluation graph</span><span class="pill">${escapeHtml(analysis.engine)}</span></summary><div class="review-tile-body">${evalGraph(analysis, game)}</div></details>` : ''}
+      </aside>
+    </div>`;
 }
 
 function renderMoveList(game, analysis, currentPly) {
@@ -1532,18 +1623,6 @@ function evalGraph(analysis, game) {
 
 async function handleReviewSquare(square) {
   if (!state.review || state.review.tryBusy) return;
-  if (state.review.drawArrows && !state.review.tryMode) {
-    if (!state.review.drawStart) {
-      state.review.drawStart = square;
-      state.review.message = `Starting yellow arrow at ${square}. Choose its destination.`;
-      playReviewSound('arrow'); render(); return;
-    }
-    const from = state.review.drawStart;
-    state.review.drawStart = null;
-    if (from === square) { state.review.message = 'Choose a different destination square.'; render(); return; }
-    await addCustomArrow(from, square);
-    return;
-  }
   const chess = reviewChess(); if (!chess) return;
   const previous = state.review.selected;
   if (!previous) { state.review.selected = square; state.review.message = ''; render(); return; }
@@ -1767,7 +1846,7 @@ function renderPuzzlePlayer(current) {
   const puzzle = current.puzzle; const chess = puzzleChess();
   const solutionText = puzzle.solutionSan?.length ? puzzle.solutionSan.join(' ') : puzzle.solution.map((uci) => `${uci.slice(0, 2)}–${uci.slice(2, 4)}`).join(' ');
   const lastUci = current.entered.at(-1); const lastMove = lastUci ? { from: lastUci.slice(0, 2), to: lastUci.slice(2, 4) } : null;
-  return `<div class="puzzle-layout"><section class="card puzzle-card"><div class="row-between" style="margin-bottom:13px"><span class="pill ${current.status === 'solved' ? 'pill-green' : current.status === 'failed' ? 'pill-red' : 'pill-accent'}">${current.status === 'solved' ? 'Solved' : current.status === 'failed' ? 'Not quite' : current.status === 'revealed' ? 'Solution revealed' : 'Your move'}</span><button class="btn btn-ghost btn-small" data-action="close-puzzle">← Back to queue</button></div><div class="board-shell">${boardHtml(chess, { boardType: 'puzzle', orientation: current.orientation, interactive: current.status === 'playing', selected: current.selected, lastMove })}</div><div class="board-caption"><span>${escapeHtml(puzzle.theme || 'tactics')} · ${puzzle.rating ? `rating ${puzzle.rating}` : 'rating unavailable'}</span><span>${current.entered.length} move${current.entered.length === 1 ? '' : 's'} entered</span></div></section><section class="card card-pad puzzle-info"><div class="eyebrow">${puzzle.source === 'postmortem' ? 'Personalized from your game' : puzzle.source === 'lichess-themed' ? 'Lichess themed practice' : 'Lichess daily'}</div><h2>${escapeHtml(puzzle.theme || 'Find the best move')}</h2><p>${puzzle.source === 'postmortem' ? `This position comes from move ${puzzle.moveNumber || '—'} of your imported game. Find the engine’s best first move.` : 'Find the solution line supplied by Lichess. Opponent replies are played automatically.'}</p>${puzzle.gameUrl ? `<a class="small" href="${attr(safeUrl(puzzle.gameUrl))}" target="_blank" rel="noreferrer">Related game ${icon('external')}</a>` : ''}<div class="divider"></div>${current.message ? `<div class="${current.status === 'failed' ? 'form-error' : 'form-success'}" style="margin-bottom:13px">${escapeHtml(current.message)}</div>` : ''}${current.hint || current.status !== 'playing' ? `<div class="puzzle-solution"><span>Solution:</span> ${escapeHtml(solutionText)}</div>` : `<button class="btn btn-secondary btn-small" data-action="puzzle-hint">Reveal first move</button>`}<div class="puzzle-actions"><button class="btn btn-secondary btn-small" data-action="puzzle-reset">Reset</button><button class="btn btn-ghost btn-small" data-action="puzzle-solution">Show solution</button>${puzzle.source === 'postmortem' ? `<button class="btn btn-ghost btn-small" data-action="more-like-this" data-theme="${attr(puzzle.theme)}">More like this</button>` : ''}</div>${current.status === 'solved' ? `<div class="form-success" style="margin-top:16px">Nice solve. Your next review is scheduled using SM-2-lite on this device.</div>` : ''}<div class="divider"></div><p class="form-note">${escapeHtml(puzzle.explanation || 'Solve the position and compare your line with the supplied solution.')}</p></section></div>`;
+  return `<div class="puzzle-layout"><section class="card puzzle-card"><div class="row-between" style="margin-bottom:13px"><span class="pill ${current.status === 'solved' ? 'pill-green' : current.status === 'failed' ? 'pill-red' : 'pill-accent'}">${current.status === 'solved' ? 'Solved' : current.status === 'failed' ? 'Not quite' : current.status === 'revealed' ? 'Solution revealed' : 'Your move'}</span><button class="btn btn-ghost btn-small" data-action="close-puzzle">← Back to queue</button></div><div class="board-shell">${boardHtml(chess, { boardType: 'puzzle', orientation: current.orientation, interactive: current.status === 'playing', selected: current.selected, lastMove })}</div><div class="board-caption"><span>${escapeHtml(puzzle.theme || 'tactics')} · ${puzzle.rating ? `${puzzle.source === 'postmortem' ? 'game rating' : 'rating'} ${escapeHtml(puzzle.rating)}` : 'rating unavailable'}</span><span>${current.entered.length} move${current.entered.length === 1 ? '' : 's'} entered</span></div></section><section class="card card-pad puzzle-info"><div class="eyebrow">${puzzle.source === 'postmortem' ? 'Personalized from your game' : puzzle.source === 'lichess-themed' ? 'Lichess themed practice' : 'Lichess daily'}</div><h2>${escapeHtml(puzzle.theme || 'Find the best move')}</h2><p>${puzzle.source === 'postmortem' ? `This position comes from move ${puzzle.moveNumber || '—'} of your imported game. Find the engine’s best first move.` : 'Find the solution line supplied by Lichess. Opponent replies are played automatically.'}</p>${puzzle.gameUrl ? `<a class="small" href="${attr(safeUrl(puzzle.gameUrl))}" target="_blank" rel="noreferrer">Related game ${icon('external')}</a>` : ''}<div class="divider"></div>${current.message ? `<div class="${current.status === 'failed' ? 'form-error' : 'form-success'}" style="margin-bottom:13px">${escapeHtml(current.message)}</div>` : ''}${current.hint || current.status !== 'playing' ? `<div class="puzzle-solution"><span>Solution:</span> ${escapeHtml(solutionText)}</div>` : `<button class="btn btn-secondary btn-small" data-action="puzzle-hint">Reveal first move</button>`}<div class="puzzle-actions"><button class="btn btn-secondary btn-small" data-action="puzzle-reset">Reset</button><button class="btn btn-ghost btn-small" data-action="puzzle-solution">Show solution</button>${puzzle.source === 'postmortem' ? `<button class="btn btn-ghost btn-small" data-action="more-like-this" data-theme="${attr(puzzle.theme)}">More like this</button>` : ''}</div>${current.status === 'solved' ? `<div class="form-success" style="margin-top:16px">Nice solve. Your next review is scheduled using SM-2-lite on this device.</div>` : ''}<div class="divider"></div><p class="form-note">${escapeHtml(puzzle.explanation || 'Solve the position and compare your line with the supplied solution.')}</p></section></div>`;
 }
 
 async function loadDailyPuzzle() {
@@ -2112,20 +2191,13 @@ async function handleAction(action, element) {
     case 'open-report-game': { const game = state.games.find((item) => item.id === gameId); if (game) openReview(gameId); break; }
     case 'flip-board': if (state.review) { state.review.orientation = state.review.orientation === 'white' ? 'black' : 'white'; render(); } break;
     case 'toggle-arrows': if (state.review) { state.review.showArrows = !state.review.showArrows; render(); } break;
-    case 'toggle-draw-arrows': if (state.review && !state.review.tryBusy) {
-      state.review.drawArrows = !state.review.drawArrows;
-      state.review.drawStart = null;
-      if (state.review.drawArrows) { state.review.tryMode = false; clearTryState(state.review); state.review.selected = null; state.review.message = 'Choose a starting square, then its destination. Yellow arrows are saved on this position.'; }
-      else state.review.message = '';
-      render();
-    } break;
     case 'clear-custom-arrows': await clearCustomArrows(); break;
-    case 'toggle-try': if (state.review && !state.review.tryBusy) { state.review.tryMode = !state.review.tryMode; state.review.drawArrows = false; state.review.drawStart = null; clearTryState(state.review); state.review.selected = null; state.review.message = state.review.tryMode ? 'Try-it mode: click a legal move. Stockfish will answer and show the eval swing.' : ''; render(); } break;
+    case 'toggle-try': if (state.review && !state.review.tryBusy) { state.review.tryMode = !state.review.tryMode; clearTryState(state.review); state.review.selected = null; state.review.message = state.review.tryMode ? 'Try-it mode: click a legal move. Stockfish will answer and show the eval swing.' : ''; render(); } break;
     case 'reset-review': {
       const review = state.review;
       if (review && !review.tryBusy) {
         const alreadyAtStart = (review.ply || 0) === 0;
-        review.tryMode = false; review.drawArrows = false; review.drawStart = null;
+        review.tryMode = false;
         clearTryState(review); review.selected = null; review.message = '';
         if (alreadyAtStart) render(); else setReviewPly(0);
       }
@@ -2153,6 +2225,19 @@ async function handleAction(action, element) {
       break;
     }
     case 'start-daily': if (state.dailyPuzzle) startPuzzle(state.dailyPuzzle); break;
+    case 'open-similar-puzzle': {
+      const candidate = state.similarPuzzles.find((item) => item.id === element.dataset.puzzleId);
+      const saved = puzzlesForPlayer().find((item) => item.id === element.dataset.puzzleId);
+      const puzzle = saved || candidate;
+      if (!puzzle) { toast('That similar puzzle is no longer available.', 'error'); break; }
+      if (puzzle.source === 'postmortem' && !saved) {
+        state.puzzles.push(puzzle);
+        try { await dbPut('puzzles', puzzle); }
+        catch (error) { toast(`Puzzle opened, but it could not be saved: ${error.message}`, 'error', 10000); }
+      }
+      startPuzzle(puzzle);
+      break;
+    }
     case 'open-puzzle': { const puzzle = puzzlesForPlayer().find((item) => item.id === element.dataset.puzzleId) || (state.dailyPuzzle?.id === element.dataset.puzzleId ? state.dailyPuzzle : null) || (state.themedPuzzle?.id === element.dataset.puzzleId ? state.themedPuzzle : null); if (puzzle) startPuzzle(puzzle); break; }
     case 'close-puzzle': state.puzzle = null; render(); break;
     case 'puzzle-reset': if (state.puzzle) { state.puzzle.entered = []; state.puzzle.status = 'playing'; state.puzzle.message = ''; state.puzzle.hint = false; state.puzzle.selected = null; render(); } break;
@@ -2172,7 +2257,41 @@ async function handleAction(action, element) {
   }
 }
 
+let arrowPointer = null;
+let suppressArrowClick = false;
+
+document.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || !state.review || state.tab !== 'review' || state.review.tryBusy) return;
+  const square = event.target.closest?.('[data-action="square"]');
+  if (!square || square.closest('[data-board="puzzle"]')) return;
+  arrowPointer = { from: square.dataset.square, x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+});
+
+document.addEventListener('pointerup', (event) => {
+  const start = arrowPointer;
+  if (!start || start.pointerId !== event.pointerId) return;
+  arrowPointer = null;
+  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8 || state.review?.tryBusy) return;
+  const pointedSquare = event.target.closest?.('[data-action="square"]')
+    || document.elementFromPoint(event.clientX, event.clientY)?.closest?.('[data-action="square"]');
+  const to = pointedSquare?.dataset.square;
+  if (!to || to === start.from || pointedSquare.closest('[data-board="puzzle"]')) return;
+  // A drag is an annotation, not a square selection or a played move.
+  suppressArrowClick = true;
+  setTimeout(() => { suppressArrowClick = false; }, 100);
+  event.preventDefault();
+  addCustomArrow(start.from, to).catch((error) => toast(error.message || 'Could not save the arrow.', 'error'));
+});
+
+document.addEventListener('pointercancel', () => { arrowPointer = null; });
+
 document.addEventListener('click', (event) => {
+  if (suppressArrowClick && event.target.closest?.('[data-board="review"]')) {
+    suppressArrowClick = false;
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   const tab = event.target.closest('[data-tab]');
   if (tab) { event.preventDefault(); navigate(tab.dataset.tab); return; }
   const square = event.target.closest('[data-action="square"]');
@@ -2194,7 +2313,6 @@ document.addEventListener('keydown', (event) => {
   const typing = target instanceof Element && target.matches('input, textarea, select, [contenteditable="true"]');
   if (event.key === 'Escape') {
     closeModal(); $('#sidebar')?.classList.remove('open'); $('#mobile-overlay')?.classList.remove('visible');
-    if (state.review?.drawArrows) { state.review.drawArrows = false; state.review.drawStart = null; state.review.message = ''; render(); }
     return;
   }
   if (state.tab === 'review' && state.review && !state.review.tryBusy && !typing && !$('#modal-root').children.length && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {

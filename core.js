@@ -418,7 +418,7 @@ export function gameFromPgn(pgn, username = 'Imported player', source = 'pgn') {
     playerRating: Number(color === 'w' ? headers.WhiteElo : headers.BlackElo) || null,
     white: { name: white, rating: Number(headers.WhiteElo) || null }, black: { name: black, rating: Number(headers.BlackElo) || null },
     result, resultForPlayer: resultForPlayer(result, color), date: headers.Date ? headers.Date.replace(/\./g, '-') : null,
-    url: headers.Site || null, pgn, initialFen: parsed.initialFen, finalFen: parsed.finalFen, moves: parsed.moves, headers,
+    url: headers.Site && headers.Site !== '?' ? headers.Site : null, pgn, initialFen: parsed.initialFen, finalFen: parsed.finalFen, moves: parsed.moves, headers,
     timeControl: headers.TimeControl || null, timeControlLabel: timeControlLabel(headers.TimeControl), speed: timeControlLabel(headers.TimeControl).toLowerCase(), rated: true,
     opening: cleanOpening(headers.Opening), eco: headers.ECO || null, termination: headers.Termination || null, clocks: null, importedAt: new Date().toISOString(),
   };
@@ -897,10 +897,11 @@ export function puzzleFromMove(game, move) {
   if (!game || !move?.before || !engineBestUci || engineBestUci === uciFromMove(move)) return null;
   if (!['Mistake', 'Blunder'].includes(move.classification) && !move.missedWin) return null;
   const line = (move.bestLineUci?.length ? move.bestLineUci : [engineBestUci]).slice(0, 4);
-  const chess = new Chess(move.before);
+  let chess;
   const solution = [];
   const solutionSan = [];
   try {
+    chess = new Chess(move.before);
     for (const uci of line) {
       const played = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || undefined });
       solution.push(`${played.from}${played.to}${played.promotion || ''}`);
@@ -912,8 +913,16 @@ export function puzzleFromMove(game, move) {
   if (!solution.length) return null;
   const tactical = (move.themes || []).length > 0 || /[x+#]/.test(move.bestSan || '') || /=[QRBN]/.test(move.bestSan || '');
   if (!tactical) return null;
-  const theme = move.themes?.[0] || (move.bestSan?.includes('x') ? 'capture' : 'best move');
-  const rating = clamp(Math.round((game.playerRating || 1200) + (move.cpLoss || 200) / 100), 400, 2500);
+  const themes = [...new Set([
+    ...(move.themes || []),
+    ...(move.bestSan?.includes('x') ? ['capture'] : []),
+    ...(move.bestSan?.includes('#') ? ['missed mate'] : []),
+  ])];
+  const theme = themes[0] || 'best move';
+  const playerRating = Number(game.playerRating);
+  const rating = Number.isFinite(playerRating) && playerRating > 0
+    ? Math.round(playerRating)
+    : null;
   return {
     id: `postmortem:${game.playerId || 'unknown'}:${game.id}:${move.ply}`,
     fen: move.before,
@@ -921,13 +930,14 @@ export function puzzleFromMove(game, move) {
     solutionSan,
     requiredMoves: 1,
     theme,
+    themes,
     rating,
     source: 'postmortem',
     playerId: game.playerId,
     sourceGameId: game.id,
     gameUrl: game.url,
     moveNumber: move.moveNumber,
-    explanation: `The engine preferred ${move.bestSan || move.bestUci} instead of ${move.san}. Centipawn loss: ${move.cpLoss}.`,
+    explanation: `The engine preferred ${move.bestSan || move.bestUci} instead of ${move.san}. Saved line: ${solutionSan.join(' ')}. Centipawn loss: ${move.cpLoss ?? 'unavailable'}.`,
     createdAt: new Date().toISOString(),
   };
 }
@@ -944,7 +954,12 @@ export function generatePuzzles(games, analyses) {
       if (puzzle && !seen.has(puzzle.id)) { puzzles.push(puzzle); seen.add(puzzle.id); }
     }
   }
-  return puzzles.sort((a, b) => b.rating - a.rating);
+  return puzzles.sort((a, b) => {
+    if (a.rating == null && b.rating == null) return 0;
+    if (a.rating == null) return 1;
+    if (b.rating == null) return -1;
+    return b.rating - a.rating;
+  });
 }
 
 export function schedulePuzzle(progress = {}, solved = true, now = Date.now()) {
