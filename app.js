@@ -31,7 +31,7 @@ const state = {
   connect: { source: 'lichess', chesscom: '', lichess: '', token: '', busy: false, error: '' },
   gamesFilters: { search: '', color: '', timeControl: '', result: '' },
   reportFilters: { from: '', to: '', color: '', timeControl: '' },
-  review: null, puzzle: null, dailyPuzzle: null, themedPuzzle: null, dailyLoading: false, themedLoading: false,
+  review: null, reviewPanel: 'moves', puzzle: null, dailyPuzzle: null, themedPuzzle: null, dailyLoading: false, themedLoading: false,
   jobs: new Map(), analysisJobs: new Map(), engine: null, engineTest: null,
   generatedPuzzlesLoading: false, storageEstimate: null, importBusy: false,
   sharedReviewStatus: { state: 'idle', message: 'Completed reviews can be shared with the Render service.' },
@@ -260,7 +260,9 @@ function renderNav() {
 }
 
 function render() {
+  ensureReviewSelection();
   document.body.classList.toggle('light', state.settings.theme === 'light');
+  document.body.classList.toggle('review-mode', state.tab === 'review' && Boolean(state.review));
   renderNav();
   const renderers = { dashboard: renderDashboard, games: renderGames, report: renderReport, puzzles: renderPuzzles, review: renderReview, progress: renderProgress, settings: renderSettings };
   $('#view').innerHTML = (renderers[state.tab] || renderDashboard)();
@@ -275,7 +277,7 @@ function navigate(tab) {
   state.tab = tab;
   if (location.hash !== `#${tab}`) history.replaceState(null, '', `#${tab}`);
   $('#sidebar').classList.remove('open'); $('#mobile-overlay').classList.remove('visible');
-  render(); window.scrollTo({ top: 0, behavior: 'smooth' });
+  render(); window.scrollTo({ top: 0, behavior: tab === 'review' ? 'auto' : 'smooth' });
 }
 
 function pageHead(eyebrow, title, description, actions = '') {
@@ -1417,6 +1419,15 @@ async function addCustomArrow(from, to) {
   render();
 }
 
+function hasReviewCustomArrows() {
+  const review = state.review;
+  const game = state.games.find((item) => item.id === review?.gameId);
+  const chess = reviewChess();
+  if (!review || !game || !chess) return false;
+  const { fen } = arrowPositionFor(review, chess);
+  return customArrowsFor(game, review.ply, fen).length > 0;
+}
+
 async function clearCustomArrows() {
   const review = state.review;
   const game = state.games.find((item) => item.id === review?.gameId);
@@ -1440,16 +1451,30 @@ function clearTryState(review) {
   Object.assign(review, { tryFen: null, tryBasePly: review.ply || 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null, tryBeforeCp: null, tryAfterCp: null, tryBusy: false });
 }
 
-function openReview(gameId, moveIndex = null) {
-  const game = state.games.find((item) => item.id === gameId);
-  if (!game || game.playerId !== activePlayer()?.id) { toast('That game is not in the active player’s library. Switch players or sync it first.', 'error'); return; }
-  state.review = {
-    gameId, ply: moveIndex == null ? 0 : clamp(Number(moveIndex), 0, game.moves?.length || 0),
+function createReviewState(game, moveIndex = null) {
+  return {
+    gameId: game.id, ply: moveIndex == null ? 0 : clamp(Number(moveIndex), 0, game.moves?.length || 0),
     orientation: game.playerColor === 'b' ? 'black' : 'white', selected: null, tryMode: false,
     tryFen: null, tryBasePly: 0, tryMoveCount: 0, tryLastMove: null, tryResponseSan: '', tryEval: null,
     tryBeforeCp: null, tryAfterCp: null, tryBusy: false,
     showArrows: true, message: '',
   };
+}
+
+function ensureReviewSelection() {
+  if (state.tab !== 'review') return;
+  const current = state.review && state.games.find((item) => item.id === state.review.gameId && item.playerId === activePlayer()?.id);
+  if (current) return;
+  const game = sortedGames(playerGames())[0] || null;
+  if (game) state.reviewPanel = 'moves';
+  state.review = game ? createReviewState(game) : null;
+}
+
+function openReview(gameId, moveIndex = null) {
+  const game = state.games.find((item) => item.id === gameId);
+  if (!game || game.playerId !== activePlayer()?.id) { toast('That game is not in the active player’s library. Switch players or sync it first.', 'error'); return; }
+  state.reviewPanel = 'moves';
+  state.review = createReviewState(game, moveIndex);
   state.tab = 'review'; history.replaceState(null, '', '#review'); render();
   ensureSharedAnalyses([game], { notify: true }).catch((error) => {
     const message = reviewErrorMessage(error);
@@ -1495,7 +1520,7 @@ function similarPuzzlesForReview(game, tactical, currentTactical, currentMove) {
 
 function renderReview() {
   const game = state.games.find((item) => item.id === state.review?.gameId);
-  if (!game || game.playerId !== activePlayer()?.id) return pageHead('Postmortem mode', 'Review a game', 'Choose a game from your library to inspect its moves and engine analysis.') + `<div class="card">${emptyState('review', 'No game selected', 'Open any imported game from the Games tab. Your board and move list will appear here.', `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
+  if (!game || game.playerId !== activePlayer()?.id) return pageHead('Postmortem mode', 'Review a game', 'Choose a game from your library to inspect its moves and engine analysis.') + `<div class="card">${emptyState('review', 'No game selected', 'Import a game or sync an account. Your board and move list will appear here automatically.', `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
   const analysis = analysisFor(game.id);
   const chess = reviewChess();
   if (!chess) return pageHead('Postmortem mode', 'Review unavailable', 'This game has no readable position.') + `<div class="card">${emptyState('review', 'Position unavailable', game.parseError || 'The imported record could not be replayed.')}</div>`;
@@ -1547,16 +1572,21 @@ function renderReview() {
   const keyMomentsHtml = keyMoments.length
     ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>`
     : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.');
-  return `${pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions)}${renderAnalysisJobs(game.playerId)}${analysis?.reuseSource ? `<div class="form-success" style="margin-bottom:16px">Saved review reused from ${analysis.reuseSource === 'shared' ? 'the shared Render service' : 'this device'}; no new Stockfish analysis was run for this import.</div>` : ''}
-    <div class="review-layout">
+  const reviewHeader = pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions);
+  const reviewNotices = `${renderAnalysisJobs(game.playerId)}${analysis?.reuseSource ? `<div class="form-success">Saved review reused from ${analysis.reuseSource === 'shared' ? 'the shared Render service' : 'this device'}; no new Stockfish analysis was run for this import.</div>` : ''}${state.review.tryBusy ? '<div class="form-note review-inline-note">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note review-inline-note" style="color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}`;
+  return `<div class="review-layout">
       <section class="card review-board-card">
         <div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div>
         <div class="board-with-eval"><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows })}</div>${verticalEvalBar(whiteCp, whiteWin)}</div>
-        <div class="board-caption"><span>${tryMode ? 'Try-it: click to play · drag to annotate' : 'Drag between squares to draw a yellow arrow · click to inspect'}</span><span>${tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div>
-        <div class="review-navigation" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div>
-        ${state.review.tryBusy ? '<div class="form-note review-inline-note">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note review-inline-note" style="color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}
+        <div class="board-caption"><span>${tryMode ? 'Try-it: click to play · right-drag to annotate · left-click to clear' : 'Right-drag to draw a yellow arrow · left-click to clear'}</span><span>${tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div>
       </section>
-      <aside class="review-side">
+      <aside class="review-side panel-${state.reviewPanel || 'moves'}">
+        <div class="review-side-header">${reviewHeader}</div>
+        <div class="review-panel-tabs" role="tablist" aria-label="Review panel">
+          ${[['moves', 'Moves'], ['analysis', 'Analysis'], ['practice', 'Practice']].map(([panel, label]) => `<button type="button" role="tab" aria-selected="${(state.reviewPanel || 'moves') === panel}" data-action="review-panel" data-panel="${panel}">${label}</button>`).join('')}
+        </div>
+        <div class="review-panel-body">
+        <div class="review-notices">${reviewNotices}</div>
         <section class="card review-tile engine-tile">
           <div class="tile-heading"><div><div class="eyebrow">Engine</div><h2 class="card-title">Best move now</h2></div>${engineDepth}</div>
           ${currentTactical.bestMove?.san ? `<div class="best-move-san">${escapeHtml(currentTactical.bestMove.san)}</div>` : '<p class="tile-empty">No engine best move is saved for this position.</p>'}
@@ -1588,11 +1618,13 @@ function renderReview() {
             <button class="btn btn-ghost btn-small" data-action="export-pgn" data-game-id="${attr(game.id)}">${icon('download')} Annotated PGN</button>
             ${game.url ? `<a class="btn btn-ghost btn-small" href="${attr(safeUrl(game.url))}" target="_blank" rel="noreferrer">Original game ${icon('external')}</a>` : ''}
           </div>
-          <p class="tile-hint">Yellow arrows are always available: drag from one square to another. No draw-mode toggle is needed.</p>
+          <p class="tile-hint">Right-drag between squares to draw yellow arrows. Left-click the board to clear them; no draw-mode toggle is needed.</p>
         </section>
-        <details class="card review-tile collapsible"><summary><span>Moves</span><span class="pill">${game.moves?.length || 0} plies</span></summary><div class="review-tile-body">${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div></details>
-        <details class="card review-tile collapsible"><summary><span>Key moments</span><span class="pill">${keyMoments.length}</span></summary><div class="review-tile-body">${keyMomentsHtml}</div></details>
-        ${analysis?.moves?.length ? `<details class="card review-tile collapsible"><summary><span>Evaluation graph</span><span class="pill">${escapeHtml(analysis.engine)}</span></summary><div class="review-tile-body">${evalGraph(analysis, game)}</div></details>` : ''}
+        <details class="card review-tile collapsible moves-panel" open><summary><span>Moves</span><span class="pill">${game.moves?.length || 0} plies</span></summary><div class="review-tile-body">${game.moves?.length ? renderMoveList(game, analysis, ply) : emptyState('info', 'Moves unavailable', game.parseError || 'This record does not contain a readable main line.')}</div></details>
+        <details class="card review-tile collapsible analysis-panel" open><summary><span>Key moments</span><span class="pill">${keyMoments.length}</span></summary><div class="review-tile-body">${keyMomentsHtml}</div></details>
+        ${analysis?.moves?.length ? `<details class="card review-tile collapsible analysis-panel" open><summary><span>Evaluation graph</span><span class="pill">${escapeHtml(analysis.engine)}</span></summary><div class="review-tile-body">${evalGraph(analysis, game)}</div></details>` : ''}
+        </div>
+        <div class="review-navigation review-playback" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div>
       </aside>
     </div>`;
 }
@@ -2200,6 +2232,7 @@ async function handleAction(action, element) {
     case 'open-report-game': { const game = state.games.find((item) => item.id === gameId); if (game) openReview(gameId); break; }
     case 'flip-board': if (state.review) { state.review.orientation = state.review.orientation === 'white' ? 'black' : 'white'; render(); } break;
     case 'toggle-arrows': if (state.review) { state.review.showArrows = !state.review.showArrows; render(); } break;
+    case 'review-panel': if (['moves', 'analysis', 'practice'].includes(element.dataset.panel)) { state.reviewPanel = element.dataset.panel; render(); } break;
     case 'clear-custom-arrows': await clearCustomArrows(); break;
     case 'toggle-try': if (state.review && !state.review.tryBusy) { state.review.tryMode = !state.review.tryMode; clearTryState(state.review); state.review.selected = null; state.review.message = state.review.tryMode ? 'Try-it mode: click a legal move. Stockfish will answer and show the eval swing.' : ''; render(); } break;
     case 'reset-review': {
@@ -2267,13 +2300,14 @@ async function handleAction(action, element) {
 }
 
 let arrowPointer = null;
-let suppressArrowClick = false;
+let suppressArrowClick = null;
 
 document.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || !state.review || state.tab !== 'review' || state.review.tryBusy) return;
+  if (!state.review || state.tab !== 'review' || state.review.tryBusy) return;
   const square = event.target.closest?.('[data-action="square"]');
-  if (!square || square.closest('[data-board="puzzle"]')) return;
-  arrowPointer = { from: square.dataset.square, x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+  if (!square || !square.closest('[data-board="review"]') || ![0, 2].includes(event.button)) return;
+  if (event.button === 2) event.preventDefault();
+  arrowPointer = { from: square.dataset.square, x: event.clientX, y: event.clientY, pointerId: event.pointerId, button: event.button };
 });
 
 document.addEventListener('pointerup', (event) => {
@@ -2281,24 +2315,46 @@ document.addEventListener('pointerup', (event) => {
   if (!start || start.pointerId !== event.pointerId) return;
   arrowPointer = null;
   if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8 || state.review?.tryBusy) return;
+  // A drag is not a square selection or a played move. Suppress only the
+  // click belonging to this button, so a following left-click can clear it.
+  suppressArrowClick = start.button;
+  setTimeout(() => { suppressArrowClick = null; }, 100);
+  if (start.button !== 2) return;
   const pointedSquare = event.target.closest?.('[data-action="square"]')
     || document.elementFromPoint(event.clientX, event.clientY)?.closest?.('[data-action="square"]');
   const to = pointedSquare?.dataset.square;
-  if (!to || to === start.from || pointedSquare.closest('[data-board="puzzle"]')) return;
-  // A drag is an annotation, not a square selection or a played move.
-  suppressArrowClick = true;
-  setTimeout(() => { suppressArrowClick = false; }, 100);
+  if (!to || to === start.from || !pointedSquare.closest('[data-board="review"]')) return;
   event.preventDefault();
   addCustomArrow(start.from, to).catch((error) => toast(error.message || 'Could not save the arrow.', 'error'));
 });
 
 document.addEventListener('pointercancel', () => { arrowPointer = null; });
 
+document.addEventListener('contextmenu', (event) => {
+  if (!state.review || state.tab !== 'review' || !event.target.closest?.('[data-board="review"]')) return;
+  event.preventDefault();
+});
+
 document.addEventListener('click', (event) => {
-  if (suppressArrowClick && event.target.closest?.('[data-board="review"]')) {
-    suppressArrowClick = false;
+  const reviewBoard = event.target.closest?.('[data-board="review"]');
+  if (reviewBoard && suppressArrowClick !== null) {
+    const suppressedButton = suppressArrowClick;
+    suppressArrowClick = null;
+    if (event.button === suppressedButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+  }
+  if (reviewBoard && event.button !== 0) {
     event.preventDefault();
     event.stopPropagation();
+    return;
+  }
+  if (reviewBoard && event.button === 0 && state.review && !state.review.tryBusy && hasReviewCustomArrows()) {
+    event.preventDefault();
+    event.stopPropagation();
+    clearCustomArrows().catch((error) => toast(error.message || 'Could not clear arrows.', 'error'));
     return;
   }
   const tab = event.target.closest('[data-tab]');
