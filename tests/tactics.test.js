@@ -96,3 +96,88 @@ test('an invalid saved PV is not presented as a verified engine line', () => {
   assert.equal(review.bestLineVerified, false);
   assert.equal(review.bestLine.length, 1);
 });
+
+test('a multi-move capture identifies the moved piece and shows the ordered line', () => {
+  const beforeFen = 'k3q3/8/8/8/8/8/8/K3R3 w - - 0 1';
+  const afterFen = 'k3q3/8/8/8/8/8/4R3/K7 b - - 0 1';
+  const playedMove = { san: 'Re2', uci: 'e1e2', from: 'e1', to: 'e2', before: beforeFen, after: afterFen, color: 'w' };
+  const review = buildTacticalReview({
+    fen: afterFen,
+    playedMove,
+    playedAnalysis: { classification: 'Blunder', cpLoss: 600, themes: ['hanging piece'], bestLineUci: ['a1b1'], bestSan: 'Kb1' },
+    positionEval: { pv: ['e8e7', 'a1b1', 'e7e2'], cp: -600 },
+    beforeEval: { pv: ['a1b1'], bestMove: 'a1b1', bestSan: 'Kb1' },
+  });
+  assert.equal(review.captureTarget, 'played-piece');
+  assert.deepEqual(review.captureLine.map((move) => move.san), ['Qe7', 'Kb1', 'Qxe2']);
+  assert.equal(review.capture.targetSquare, 'e2');
+  assert.match(review.explanation, /moved white rook/);
+});
+
+test('a forced mate explains the loss with the saved move order', () => {
+  const beforeFen = 'rn1qkbnr/ppp2p1p/3p2p1/4N3/2B1P1b1/2N5/PPPP1PPP/R1BQK2R b KQ - 0 5';
+  const afterFen = 'rn1qkbnr/ppp2p1p/3p2p1/4N3/2B1P3/2N5/PPPP1PPP/R1BbK2R w KQ - 0 6';
+  const playedMove = { san: 'Bxd1', uci: 'g4d1', from: 'g4', to: 'd1', before: beforeFen, after: afterFen, color: 'b' };
+  const review = buildTacticalReview({
+    fen: afterFen,
+    playedMove,
+    playedAnalysis: { classification: 'Blunder', cpLoss: 1000, themes: ['hanging piece'], bestLineUci: ['d6e5'], bestSan: 'dxe5' },
+    positionEval: { mate: 1, pv: ['c4f7', 'e8e7', 'c3d5'] },
+    beforeEval: { pv: ['d6e5'] },
+  });
+  assert.equal(review.opponentMate, true);
+  assert.deepEqual(review.lossLine.map((move) => move.san), ['Bxf7+', 'Ke7', 'Nd5#']);
+  assert.equal(review.lossLineVerified, true);
+  assert.match(review.explanation, /forced mate/);
+  assert.match(review.explanation, /Nd5#/);
+});
+
+test('a PV mate without a mate score is not overstated as forced', () => {
+  const beforeFen = 'rn1qkbnr/ppp2p1p/3p2p1/4N3/2B1P1b1/2N5/PPPP1PPP/R1BQK2R b KQ - 0 5';
+  const afterFen = 'rn1qkbnr/ppp2p1p/3p2p1/4N3/2B1P3/2N5/PPPP1PPP/R1BbK2R w KQ - 0 6';
+  const playedMove = { san: 'Bxd1', uci: 'g4d1', from: 'g4', to: 'd1', before: beforeFen, after: afterFen, color: 'b' };
+  const review = buildTacticalReview({
+    fen: afterFen,
+    playedMove,
+    playedAnalysis: { classification: 'Blunder', cpLoss: 1000, bestLineUci: ['d6e5'], bestSan: 'dxe5' },
+    positionEval: { pv: ['c4f7', 'e8e7', 'c3d5'] },
+    beforeEval: { pv: ['d6e5'] },
+  });
+  assert.equal(review.opponentMate, true);
+  assert.equal(review.forcedMate, false);
+  assert.match(review.explanation, /ends in mate for the opponent/);
+  assert.doesNotMatch(review.explanation, /forced mate/);
+});
+
+test('en passant is tracked against the advanced pawn square', () => {
+  const beforeFen = 'k7/8/8/8/3p4/8/4P3/K7 w - - 0 1';
+  const afterFen = 'k7/8/8/8/3pP3/8/8/K7 b - e3 0 1';
+  const playedMove = { san: 'e4', uci: 'e2e4', from: 'e2', to: 'e4', before: beforeFen, after: afterFen, color: 'w' };
+  const review = buildTacticalReview({
+    fen: afterFen,
+    playedMove,
+    playedAnalysis: { classification: 'Blunder', cpLoss: 300, bestLineUci: ['a1b1'], bestSan: 'Kb1' },
+    positionEval: { pv: ['d4e3'] },
+    beforeEval: { pv: ['a1b1'] },
+  });
+  assert.equal(review.captureTarget, 'played-piece');
+  assert.equal(review.capture.san, 'dxe3');
+  assert.equal(review.capture.targetSquare, 'e4');
+});
+
+test('a legal capture of the moved piece is not labelled as engine-backed', () => {
+  const beforeFen = 'k3q3/8/8/8/8/8/8/K3R3 w - - 0 1';
+  const afterFen = 'k3q3/8/8/8/8/8/4R3/K7 b - - 0 1';
+  const playedMove = { san: 'Re2', uci: 'e1e2', from: 'e1', to: 'e2', before: beforeFen, after: afterFen, color: 'w' };
+  const review = buildTacticalReview({
+    fen: afterFen,
+    playedMove,
+    playedAnalysis: { classification: 'Mistake', cpLoss: 200, bestLineUci: ['a1b1'], bestSan: 'Kb1' },
+    positionEval: { pv: [] },
+    beforeEval: { pv: ['a1b1'] },
+  });
+  assert.equal(review.captureSource, 'legal');
+  assert.equal(review.captureTarget, 'played-piece');
+  assert.equal(review.capture.san, 'Qxe2');
+  assert.match(review.explanation, /legal capture of the moved white rook/);
+});

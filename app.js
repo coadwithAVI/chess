@@ -1519,6 +1519,13 @@ function renderReview() {
   const tactical = buildTacticalReview({ fen: chess.fen(), playedMove: currentMove, playedAnalysis: currentAnalysis, positionEval, beforeEval });
   const currentTactical = buildTacticalReview({ fen: chess.fen(), positionEval, beforeEval: positionEval });
   const canReviewMove = Boolean(currentMove && currentAnalysis);
+  const captureLabel = tactical.captureTarget === 'played-piece'
+    ? tactical.captureSource === 'legal'
+      ? 'Moved piece can be captured now · legal move, not engine-backed'
+      : `Moved piece capture · ${tactical.afterLineVerified ? 'verified engine move order' : 'partial engine replay'}`
+    : tactical.captureSource === 'legal'
+      ? 'Legal capture available · not engine-backed'
+      : tactical.afterLineVerified ? 'Engine continuation · verified move order' : 'Saved engine response · partial replay';
   const similarPuzzles = canReviewMove ? similarPuzzlesForReview(game, tactical, currentTactical, currentMove) : [];
   state.similarPuzzles = similarPuzzles;
   const onlyCurrentMatch = similarPuzzles.length > 0 && similarPuzzles.every((puzzle) => puzzle.fen === currentMove?.before);
@@ -1561,8 +1568,10 @@ function renderReview() {
           <div class="tile-heading"><div><div class="eyebrow">Move review</div><h2 class="card-title">${currentMove ? `Why ${escapeHtml(currentMove.san)}?` : 'Why this move?'}</h2></div>${classificationPill}</div>
           ${currentMove && currentAnalysis ? `<p class="tile-explanation">${escapeHtml(tactical.explanation)}</p>` : '<p class="tile-empty">Select a played move with saved analysis to see its tactical explanation.</p>'}
           ${canReviewMove && tactical.playedCaptureLine.length ? `<div class="capture-box played-capture"><span class="tile-label">Played capture · verified legal move</span>${tacticalLineHtml(tactical.playedCaptureLine)}</div>` : ''}
-          ${canReviewMove && tactical.captureLine.length ? `<div class="capture-box"><span class="tile-label">${tactical.captureSource === 'legal' ? 'Legal capture available · not engine-backed' : tactical.afterLineVerified ? 'Engine response · verified move order' : 'Saved engine response · partial replay'}</span>${tacticalLineHtml(tactical.captureLine)}</div>` : ''}
+          ${canReviewMove && tactical.opponentMate ? `<div class="capture-box loss-line"><span class="tile-label">${tactical.lossLineVerified ? tactical.forcedMate ? 'Opponent forced mate · verified move order' : 'Opponent mate in saved line · verified move order' : 'Opponent mate indicated · partial or unavailable line'}</span>${tactical.lossLine.length ? tacticalLineHtml(tactical.lossLine) : '<p class="tile-hint">The saved evaluation indicates a forced mate, but no complete move order is saved.</p>'}${tactical.lossLine.length && !tactical.lossLineVerified ? '<p class="tile-hint">The displayed mate line is only a partial replay.</p>' : ''}</div>` : ''}
+          ${canReviewMove && tactical.captureLine.length ? `<div class="capture-box"><span class="tile-label">${captureLabel}</span>${tacticalLineHtml(tactical.captureLine)}</div>` : ''}
           ${canReviewMove && tactical.captureSource === 'engine' && tactical.afterLine.length && !tactical.afterLineVerified ? '<p class="tile-hint">The saved response line is incomplete after the displayed capture.</p>' : ''}
+          ${canReviewMove && tactical.afterLine.length ? `<details class="reply-details"><summary>Full saved engine reply · ${tactical.afterLine.length} plies · ${tactical.afterLineVerified ? 'verified move order' : 'partial replay'}</summary>${tacticalLineHtml(tactical.afterLine)}</details>` : ''}
         </section>
         <section class="card review-tile practice-tile">
           <div class="tile-heading"><div><div class="eyebrow">Train the pattern</div><h2 class="card-title">Practice similar</h2></div><span class="pill">${similarPuzzles.length}</span></div>
