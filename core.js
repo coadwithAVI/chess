@@ -611,6 +611,53 @@ export function analysisBlunders(analysis, playerColor) {
     && ['Mistake', 'Blunder'].includes(move.classification)).length;
 }
 
+/**
+ * A transparent, bounded accuracy heuristic for one analyzed game. This is
+ * intentionally labelled as an estimate: ACPL is not an official rating or
+ * accuracy system. The formula gives 100% at zero ACPL and 50% at 100 cp.
+ */
+export function gameAccuracy(analysis, playerColor) {
+  const acpl = analysisAcpl(analysis, playerColor);
+  if (acpl == null || !Number.isFinite(acpl)) return null;
+  const normalizedAcpl = Math.max(0, acpl);
+  return Math.round((100 / (1 + (normalizedAcpl / 100) ** 2)) * 10) / 10;
+}
+
+/**
+ * Estimate a rating from an accuracy percentage and a saved rating anchor.
+ * Accuracy is treated as a rough expected-score proxy, not as an official
+ * Elo calculation. Clamping keeps missing/extreme input from producing Infinity.
+ */
+export function estimateGameRating(accuracy, baselineRating) {
+  if (accuracy == null || accuracy === '' || baselineRating == null || baselineRating === '') return null;
+  const score = Number(accuracy);
+  const baseline = Number(baselineRating);
+  if (!Number.isFinite(score) || !Number.isFinite(baseline) || baseline <= 0 || score < 0 || score > 100) return null;
+  const expectedScore = clamp(score / 100, 0.05, 0.95);
+  const estimate = baseline - 400 * Math.log10((1 - expectedScore) / expectedScore);
+  return Math.round(clamp(estimate, 100, 3000));
+}
+
+/** Aggregate only the imported player's observed move classifications. */
+export function gameReviewMetrics(analysis, game) {
+  const playerColor = game?.playerColor;
+  const playerMoves = (analysis?.moves || []).filter((move) => playerColor && move.color === playerColor);
+  const classificationCounts = {};
+  for (const move of playerMoves) {
+    const label = move.classification || 'Unclassified';
+    classificationCounts[label] = (classificationCounts[label] || 0) + 1;
+  }
+  const acpl = analysisAcpl(analysis, playerColor);
+  const accuracy = gameAccuracy(analysis, playerColor);
+  return {
+    acpl,
+    accuracy,
+    estimatedElo: estimateGameRating(accuracy, game?.playerRating),
+    classificationCounts,
+    playerMoves: playerMoves.length,
+  };
+}
+
 export function filterGames(games, filters = {}) {
   return games.filter((game) => {
     if (filters.playerId && game.playerId !== filters.playerId) return false;

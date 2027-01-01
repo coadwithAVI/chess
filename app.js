@@ -7,6 +7,7 @@ import {
   phaseForMove, detectTacticalThemes, classifyMove, analysisAcpl, analysisBlunders, filterGames,
   buildReport, reportMarkdown, annotatePgn, generatePuzzles,
   schedulePuzzle, parseLichessPuzzlePayload, downloadText, reviewEvalAtPly, normalizeReviewArrows,
+  gameReviewMetrics,
 } from './core.js';
 import {
   reviewKeyForGame, reviewRecordForAnalysis, adaptReviewForGame, isCompleteAnalysis,
@@ -31,7 +32,7 @@ const state = {
   connect: { source: 'lichess', chesscom: '', lichess: '', token: '', busy: false, error: '' },
   gamesFilters: { search: '', color: '', timeControl: '', result: '' },
   reportFilters: { from: '', to: '', color: '', timeControl: '' },
-  review: null, reviewPanel: 'moves', puzzle: null, dailyPuzzle: null, themedPuzzle: null, dailyLoading: false, themedLoading: false,
+  review: null, reviewPanel: 'report', puzzle: null, dailyPuzzle: null, themedPuzzle: null, dailyLoading: false, themedLoading: false,
   jobs: new Map(), analysisJobs: new Map(), engine: null, engineTest: null,
   generatedPuzzlesLoading: false, storageEstimate: null, importBusy: false,
   sharedReviewStatus: { state: 'idle', message: 'Completed reviews can be shared with the Render service.' },
@@ -274,6 +275,8 @@ function render() {
 function navigate(tab) {
   if (searchRenderTimer) { clearTimeout(searchRenderTimer); searchRenderTimer = null; }
   if (!TABS.some(([name]) => name === tab)) tab = 'dashboard';
+  const previousTab = state.tab;
+  if (tab === 'review' && previousTab !== 'review') state.reviewPanel = 'report';
   state.tab = tab;
   if (location.hash !== `#${tab}`) history.replaceState(null, '', `#${tab}`);
   $('#sidebar').classList.remove('open'); $('#mobile-overlay').classList.remove('visible');
@@ -1466,14 +1469,14 @@ function ensureReviewSelection() {
   const current = state.review && state.games.find((item) => item.id === state.review.gameId && item.playerId === activePlayer()?.id);
   if (current) return;
   const game = sortedGames(playerGames())[0] || null;
-  if (game) state.reviewPanel = 'moves';
+  if (game) state.reviewPanel = 'report';
   state.review = game ? createReviewState(game) : null;
 }
 
 function openReview(gameId, moveIndex = null) {
   const game = state.games.find((item) => item.id === gameId);
   if (!game || game.playerId !== activePlayer()?.id) { toast('That game is not in the active player’s library. Switch players or sync it first.', 'error'); return; }
-  state.reviewPanel = 'moves';
+  state.reviewPanel = 'report';
   state.review = createReviewState(game, moveIndex);
   state.tab = 'review'; history.replaceState(null, '', '#review'); render();
   ensureSharedAnalyses([game], { notify: true }).catch((error) => {
@@ -1520,10 +1523,12 @@ function similarPuzzlesForReview(game, tactical, currentTactical, currentMove) {
 
 function renderReview() {
   const game = state.games.find((item) => item.id === state.review?.gameId);
-  if (!game || game.playerId !== activePlayer()?.id) return pageHead('Postmortem mode', 'Review a game', 'Choose a game from your library to inspect its moves and engine analysis.') + `<div class="card">${emptyState('review', 'No game selected', 'Import a game or sync an account. Your board and move list will appear here automatically.', `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
+  if (!game || game.playerId !== activePlayer()?.id) return pageHead('Postmortem mode', 'Review a game', 'Review opens your most recent imported game automatically. Import or sync a game to begin.') + `<div class="card">${emptyState('review', 'No game selected', 'Import a game or sync an account. Your board and move list will appear here automatically.', `<button class="btn btn-primary btn-small" data-tab="games">Browse games</button>`)}</div>`;
   const analysis = analysisFor(game.id);
   const chess = reviewChess();
   if (!chess) return pageHead('Postmortem mode', 'Review unavailable', 'This game has no readable position.') + `<div class="card">${emptyState('review', 'Position unavailable', game.parseError || 'The imported record could not be replayed.')}</div>`;
+  const reviewPanel = state.reviewPanel === 'practice' ? 'insights' : ['report', 'moves', 'analysis', 'insights'].includes(state.reviewPanel) ? state.reviewPanel : 'report';
+  state.reviewPanel = reviewPanel;
   const ply = state.review.ply || 0;
   const tryMode = state.review.tryMode;
   const currentMove = !tryMode && ply > 0 ? game.moves?.[ply - 1] : null;
@@ -1572,21 +1577,41 @@ function renderReview() {
   const keyMomentsHtml = keyMoments.length
     ? `<div class="key-moments">${keyMoments.slice(0, 30).map((move) => `<button class="key-moment" data-action="jump-ply" data-ply="${move.ply}"><span class="pill ${move.classification === 'Blunder' ? 'pill-red' : 'pill-orange'}">${escapeHtml(move.classification)}</span><div><span class="moment-san">${move.moveNumber}${move.color === 'b' ? '…' : '.'} ${escapeHtml(move.san)}</span><small>${move.cpLoss} cp loss${move.bestSan ? ` · best ${escapeHtml(move.bestSan)}` : ''}</small><div class="tiny muted">${escapeHtml(moveCommentary(move))}</div></div></button>`).join('')}</div>`
     : emptyState('target', analysis ? 'No major mistakes classified' : 'Analyze to reveal key moments', analysis ? 'This game has no mistake or blunder classifications at the current thresholds.' : 'Run Stockfish to classify the game’s critical moments.');
+  const metrics = gameReviewMetrics(analysis, game);
+  const classificationOrder = ['Brilliant', 'Best', 'Excellent', 'Good', 'Book', 'Inaccuracy', 'Mistake', 'Blunder', 'Unclassified'];
+  const classificationRows = classificationOrder.filter((label) => metrics.classificationCounts[label]).map((label) => {
+    const tone = ['Blunder', 'Mistake'].includes(label) ? 'red' : ['Inaccuracy', 'Good'].includes(label) ? 'orange' : 'green';
+    return `<div class="review-classification-row"><span class="classification-dot ${tone}"></span><span>${escapeHtml(label)}</span><strong>${metrics.classificationCounts[label]}</strong></div>`;
+  }).join('');
+  const accuracyValue = metrics.accuracy == null ? '—' : `${metrics.accuracy.toFixed(1)}%`;
+  const eloValue = metrics.estimatedElo == null ? '—' : `~${metrics.estimatedElo}`;
+  const reportTile = `<section class="card review-tile report-tile report-panel">
+    <div class="tile-heading"><div><div class="eyebrow">Game report</div><h2 class="card-title">How accurate was this game?</h2></div><span class="pill ${isCompleteAnalysis(analysis) ? 'pill-green' : 'pill-orange'}">${isCompleteAnalysis(analysis) ? 'Analyzed' : analysis?.moves?.length ? 'Partial' : 'Not analyzed'}</span></div>
+    <div class="review-rating-baseline"><span>${escapeHtml(activePlayer()?.username || 'You')} · ${escapeHtml(game.playerRating || '—')}</span><span>${escapeHtml(game.opponent || 'Opponent')} · ${escapeHtml(game.opponentRating || '—')}</span></div>
+    <div class="review-metric-grid">
+      <div class="review-metric accuracy-metric"><span>Accuracy estimate</span><strong>${accuracyValue}</strong><small>${metrics.acpl == null ? 'Run Stockfish to calculate' : `ACPL ${Math.round(metrics.acpl)} cp`}</small></div>
+      <div class="review-metric rating-metric"><span>Estimated Elo</span><strong>${eloValue}</strong><small>${game.playerRating ? `anchored to ${escapeHtml(game.playerRating)}` : 'saved player rating needed'}</small></div>
+    </div>
+    <div class="review-classification-list">${classificationRows || '<p class="tile-empty">Analyze your moves to see Best, Inaccuracy, Mistake, and Blunder counts.</p>'}</div>
+    <p class="tile-hint">Accuracy is a rough ACPL-based estimate, not an official score. Elo is a rough estimate anchored to the saved player rating, not a rating history.</p>
+  </section>`;
   const reviewHeader = pageHead('Postmortem mode', `${game.opponent || 'Imported game'}`, `${colorName(game.playerColor)} · ${resultLabel(game.resultForPlayer)} · ${formatDate(game.date)} · ${game.timeControlLabel || 'Time control unknown'}`, actions);
   const reviewNotices = `${renderAnalysisJobs(game.playerId)}${analysis?.reuseSource ? `<div class="form-success">Saved review reused from ${analysis.reuseSource === 'shared' ? 'the shared Render service' : 'this device'}; no new Stockfish analysis was run for this import.</div>` : ''}${state.review.tryBusy ? '<div class="form-note review-inline-note">Stockfish is choosing a response in the Web Worker…</div>' : ''}${state.review.message ? `<div class="form-note review-inline-note" style="color:var(--accent)">${escapeHtml(state.review.message)}</div>` : ''}`;
   return `<div class="review-layout">
       <section class="card review-board-card">
         <div class="review-board-top"><div><h2>${escapeHtml(game.opening || game.eco || 'Game review')}</h2><div class="small muted" style="margin-top:5px">${tryMode ? `Try line · ${state.review.tryMoveCount || 0} move${state.review.tryMoveCount === 1 ? '' : 's'}` : `Ply ${ply} / ${game.moves?.length || 0}`} · ${escapeHtml(colorName(chess.turn()))} to move</div></div><button class="icon-button" data-action="flip-board" aria-label="Flip board">⇄</button></div>
         <div class="board-with-eval"><div class="board-shell">${boardHtml(chess, { orientation: state.review.orientation, selected: state.review.selected, interactive: !state.review.tryBusy, lastMove, arrow, customArrows })}</div>${verticalEvalBar(whiteCp, whiteWin)}</div>
+        ${renderReviewMoveStrip(game, analysis, ply)}
         <div class="board-caption"><span>${tryMode ? 'Try-it: click to play · right-drag to annotate · left-click to clear' : 'Right-drag to draw a yellow arrow · left-click to clear'}</span><span>${tryMode ? 'Try-it mode is on' : '← previous · next →'}</span></div>
       </section>
-      <aside class="review-side panel-${state.reviewPanel || 'moves'}">
+      <aside class="review-side panel-${reviewPanel}">
         <div class="review-side-header">${reviewHeader}</div>
         <div class="review-panel-tabs" role="tablist" aria-label="Review panel">
-          ${[['moves', 'Moves'], ['analysis', 'Analysis'], ['practice', 'Practice']].map(([panel, label]) => `<button type="button" role="tab" aria-selected="${(state.reviewPanel || 'moves') === panel}" data-action="review-panel" data-panel="${panel}">${label}</button>`).join('')}
+          ${[['report', 'Report'], ['moves', 'Moves'], ['analysis', 'Analysis'], ['insights', 'Insights']].map(([panel, label]) => `<button type="button" role="tab" aria-selected="${reviewPanel === panel}" data-action="review-panel" data-panel="${panel}">${label}</button>`).join('')}
         </div>
         <div class="review-panel-body">
         <div class="review-notices">${reviewNotices}</div>
+        ${reportTile}
         <section class="card review-tile engine-tile">
           <div class="tile-heading"><div><div class="eyebrow">Engine</div><h2 class="card-title">Best move now</h2></div>${engineDepth}</div>
           ${currentTactical.bestMove?.san ? `<div class="best-move-san">${escapeHtml(currentTactical.bestMove.san)}</div>` : '<p class="tile-empty">No engine best move is saved for this position.</p>'}
@@ -1624,9 +1649,22 @@ function renderReview() {
         <details class="card review-tile collapsible analysis-panel" open><summary><span>Key moments</span><span class="pill">${keyMoments.length}</span></summary><div class="review-tile-body">${keyMomentsHtml}</div></details>
         ${analysis?.moves?.length ? `<details class="card review-tile collapsible analysis-panel" open><summary><span>Evaluation graph</span><span class="pill">${escapeHtml(analysis.engine)}</span></summary><div class="review-tile-body">${evalGraph(analysis, game)}</div></details>` : ''}
         </div>
-        <div class="review-navigation review-playback" aria-label="Review position navigation"><button class="btn btn-secondary btn-small" data-action="previous-ply" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>← Previous</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small" data-action="next-ply" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>Next →</button></div>
+        <div class="review-navigation review-playback" aria-label="Review position navigation"><button class="btn btn-ghost btn-small review-playback-button" data-action="jump-ply" data-ply="0" aria-label="First position" title="First position" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>⏮</button><button class="btn btn-secondary btn-small review-playback-button" data-action="previous-ply" aria-label="Previous move" title="Previous move" ${ply === 0 || state.review.tryBusy ? 'disabled' : ''}>←</button><span class="pill">Ply ${ply} / ${game.moves?.length || 0}</span><button class="btn btn-secondary btn-small review-playback-button" data-action="next-ply" aria-label="Next move" title="Next move" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>→</button><button class="btn btn-ghost btn-small review-playback-button" data-action="jump-ply" data-ply="${game.moves?.length || 0}" aria-label="Last position" title="Last position" ${ply >= (game.moves?.length || 0) || state.review.tryBusy ? 'disabled' : ''}>⏭</button></div>
       </aside>
     </div>`;
+}
+
+function renderReviewMoveStrip(game, analysis, currentPly) {
+  const moves = game.moves || [];
+  if (!moves.length) return '<div class="review-move-strip empty">No readable moves</div>';
+  return `<div class="review-move-strip" aria-label="Game moves">${moves.map((move, index) => {
+    const ply = move.ply ?? index + 1;
+    const analyzed = analysis?.moves?.[move.index ?? index];
+    const classification = analyzed?.classification || '';
+    const tone = ['Blunder'].includes(classification) ? 'blunder' : ['Mistake'].includes(classification) ? 'mistake' : ['Inaccuracy'].includes(classification) ? 'inaccuracy' : '';
+    const title = `${move.moveNumber || Math.floor(index / 2) + 1}${move.color === 'b' ? '…' : '.'} ${move.san}${classification ? ` · ${classification}` : ''}${analyzed?.cpLoss != null ? ` · ${analyzed.cpLoss} cp loss` : ''}`;
+    return `<button type="button" class="review-strip-move ${ply === currentPly ? 'current' : ''} ${tone}" data-action="jump-ply" data-ply="${ply}" title="${attr(title)}" aria-current="${ply === currentPly ? 'step' : 'false'}"><span class="strip-move-number">${move.moveNumber || Math.floor(index / 2) + 1}${move.color === 'b' ? '…' : '.'}</span><span class="strip-move-san">${escapeHtml(move.san)}</span>${tone ? `<small class="strip-class-dot ${tone}"></small>` : ''}</button>`;
+  }).join('')}</div>`;
 }
 
 function renderMoveList(game, analysis, currentPly) {
@@ -2232,7 +2270,7 @@ async function handleAction(action, element) {
     case 'open-report-game': { const game = state.games.find((item) => item.id === gameId); if (game) openReview(gameId); break; }
     case 'flip-board': if (state.review) { state.review.orientation = state.review.orientation === 'white' ? 'black' : 'white'; render(); } break;
     case 'toggle-arrows': if (state.review) { state.review.showArrows = !state.review.showArrows; render(); } break;
-    case 'review-panel': if (['moves', 'analysis', 'practice'].includes(element.dataset.panel)) { state.reviewPanel = element.dataset.panel; render(); } break;
+    case 'review-panel': if (['report', 'moves', 'analysis', 'insights'].includes(element.dataset.panel)) { state.reviewPanel = element.dataset.panel; render(); } break;
     case 'clear-custom-arrows': await clearCustomArrows(); break;
     case 'toggle-try': if (state.review && !state.review.tryBusy) { state.review.tryMode = !state.review.tryMode; clearTryState(state.review); state.review.selected = null; state.review.message = state.review.tryMode ? 'Try-it mode: click a legal move. Stockfish will answer and show the eval swing.' : ''; render(); } break;
     case 'reset-review': {
