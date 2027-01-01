@@ -146,6 +146,10 @@ test('a validated mate blunder produces a personalized tactical puzzle', () => {
   assert.equal(puzzles.length, 1);
   assert.equal(puzzles[0].solution[0], 'g7g6');
   assert.equal(puzzles[0].theme, themes[0]);
+  assert.equal(puzzles[0].rating, 1500);
+  assert.equal(game.url, null);
+  const unratedPuzzles = generatePuzzles([{ ...game, playerRating: null }], { [game.id]: { status: 'complete', moves: [analyzedMove] } });
+  assert.equal(unratedPuzzles[0].rating, null);
   const otherPlayerPuzzles = generatePuzzles([{ ...game, playerId: 'lichess:other' }], { [game.id]: { status: 'complete', moves: [analyzedMove] } });
   assert.notEqual(otherPlayerPuzzles[0].id, puzzles[0].id);
 });

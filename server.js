@@ -10,7 +10,7 @@ import { validateSharedReviewPayload, REVIEW_KEY_PREFIX } from './review.js';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 const MAX_LOOKUP_KEYS = 500;
-const PUBLIC_ROOT_FILES = new Set(['index.html', 'app.js', 'core.js', 'review.js', 'board-assets.js', 'sw.js', 'postmortem.html']);
+const PUBLIC_ROOT_FILES = new Set(['index.html', 'app.js', 'core.js', 'review.js', 'tactics.js', 'board-assets.js', 'sw.js', 'postmortem.html']);
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8', '.wasm': 'application/wasm',

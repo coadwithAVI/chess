@@ -32,7 +32,7 @@ Chess.com / Lichess public APIs
 - `server.js`: dependency-free Node HTTP server for the static app and the completed-review API. `ReviewStore` writes atomic JSON files under `DATA_DIR`.
 - `render.yaml`: Render web-service blueprint with `/var/data` persistent-disk mount.
 - `board-assets.js`: generated data URLs for the local wooden textures and Merida SVG pieces; no runtime image requests.
-- `postmortem.html`: generated standalone/raw build. `scripts/build-standalone.py` bundles a classic script and embeds the worker and WASM as Blob URLs.
+- `postmortem.html`: generated standalone/raw build. `scripts/build-standalone.py` bundles a classic script, embeds the worker source and WASM bytes, and instantiates the real engine directly inside its worker.
 - `sw.js`: same-origin app-shell cache. Cross-origin API requests bypass it; the standalone build does not register it.
 - `vendor/`: pinned chess.js ESM and single-threaded Stockfish browser WASM.
 
@@ -83,11 +83,11 @@ The principal variation is replayed through chess.js before it is saved or shown
 
 `analysis.evals[ply]` describes the position currently displayed at `ply`; `analysis.moves[ply]` is the fallback for older records without a separate eval array. Review therefore shows the recommendation for the visible position rather than the recommendation for the preceding move. Left/Right keys and Previous/Next buttons use the same bounded ply setter.
 
-User-drawn arrows are stored as `game.customArrows[ply]`, with square validation, deduplication, and a 12-arrow limit. They are yellow and separate from the blue engine arrow. Because they live on the normalized game record, IndexedDB backups and imports include them automatically. Sounds are generated with Web Audio only after a user interaction and can be disabled.
+User-drawn arrows are stored as `game.customArrows[ply]` for normal positions and `game.customArrows["try:<FEN>"]` for positions reached in Try-it mode, with square validation, deduplication, and a 12-arrow limit. Before the first Try-it move, the board is still the base ply position and reuses that ply's arrows. They are yellow and separate from the blue engine arrow. Because they live on the normalized game record, IndexedDB backups and imports include them automatically. Sounds are generated with Web Audio only after a user interaction and can be disabled.
 
 ## Standalone and raw HTML
 
-The modular site uses ES modules and needs HTTP. The optional builder creates an IIFE bundle, replaces the Stockfish worker URL with a Blob URL, embeds the pinned worker source and WASM bytes, and inlines all application/artwork data. It refuses to ship unresolved worker URLs or external script/stylesheet references. `file://` storage and CORS behavior vary by browser; static HTTP hosting is recommended for consistent API imports. The raw download button fetches this generated file over HTTP, or downloads a clean local standalone copy when already opened through `file://` (dynamic game panels are cleared first).
+The modular site uses ES modules and needs HTTP. The optional builder creates an IIFE bundle, replaces the Stockfish worker URL with a Blob URL, embeds the pinned worker source and WASM bytes, and inlines all application/artwork data. For standalone use, the builder patches only the worker’s WASM instantiation hook to use the embedded bytes directly instead of fetching a second blob URL; UCI analysis and the pinned engine remain real. It refuses to ship unresolved worker URLs or external script/stylesheet references. `file://` storage and CORS behavior vary by browser; static HTTP hosting is recommended for consistent API imports. The raw download button fetches this generated file over HTTP, or downloads a clean local standalone copy when already opened through `file://` (dynamic game panels are cleared first).
 
 ## Shared completed reviews
 
