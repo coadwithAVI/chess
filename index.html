@@ -326,6 +326,52 @@
     .collapsible[open] summary { border-bottom: 1px solid var(--line-soft); }
     .review-tile-body { padding: 13px 15px 15px; }
     .review-inline-note { margin-top: 10px; }
+
+    /* Review is a fixed workspace: only the analysis panel scrolls internally. */
+    .review-panel-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 7px; background: var(--panel-2); border-bottom: 1px solid var(--line-soft); }
+    .review-panel-tabs button { border: 0; border-radius: 7px; padding: 9px 8px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .review-panel-tabs button[aria-selected="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .review-panel-body { padding: 12px; overflow: auto; scrollbar-width: thin; }
+    .review-panel-body > section, .review-panel-body > details { display: none; }
+    .review-side.panel-analysis .review-panel-body > .engine-tile,
+    .review-side.panel-analysis .review-panel-body > .tactic-tile,
+    .review-side.panel-analysis .review-panel-body > .tools-tile,
+    .review-side.panel-analysis .review-panel-body > details.analysis-panel { display: block; }
+    .review-side.panel-moves .review-panel-body > details.moves-panel,
+    .review-side.panel-practice .review-panel-body > .practice-tile { display: block; }
+    .review-side .collapsible { display: none; }
+    .review-side .collapsible > summary { cursor: default; }
+    .review-side .collapsible > summary > span:last-child { display: none; }
+    .review-side .moves-panel .review-tile-body { padding-top: 10px; }
+    body.review-mode { overflow: hidden; }
+    body.review-mode .main { height: 100vh; min-height: 0; display: flex; flex-direction: column; }
+    body.review-mode .topbar { flex: 0 0 56px; height: 56px; position: static; }
+    body.review-mode .view { flex: 1; min-height: 0; max-width: none; display: flex; flex-direction: column; padding: 12px 20px; }
+    body.review-mode .review-layout { flex: 1; min-height: 0; height: auto; grid-template-columns: minmax(0, 1fr) minmax(300px, 390px); }
+    body.review-mode .review-board-card { height: 100%; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: 10px; }
+    body.review-mode .board-with-eval { flex: 0 0 auto; min-height: 0; max-width: none; }
+    body.review-mode .board-with-eval .board-shell { flex: 0 1 auto; width: min(100%, calc(100vh - 180px)); max-width: 650px; }
+    body.review-mode .review-board-top > div { min-width: 0; }
+    body.review-mode .review-board-top h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    body.review-mode .eval-vertical-track { min-height: 100px; }
+    body.review-mode .review-side { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); }
+    body.review-mode .review-panel-body { flex: 1; height: auto; min-height: 0; }
+    body.review-mode .review-panel-tabs { flex: 0 0 auto; }
+    body.review-mode .review-playback { flex: 0 0 auto; margin: 0; padding: 12px; border-top: 1px solid var(--line-soft); background: var(--panel-2); }
+    body.review-mode .review-side-header { flex: 0 0 auto; border-bottom: 1px solid var(--line-soft); }
+    body.review-mode .review-side-header .page-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin: 0; padding: 12px; }
+    body.review-mode .review-side-header .page-head > div:first-child { flex: 1 1 150px; min-width: 0; }
+    body.review-mode .review-side-header .page-head .eyebrow { display: none; }
+    body.review-mode .review-side-header .page-head h1 { font-size: 20px; }
+    body.review-mode .review-side-header .page-head p { max-width: none; margin-top: 5px; font-size: 11px; line-height: 1.4; }
+    body.review-mode .review-side-header .page-head .row { flex: 0 0 auto; }
+    body.review-mode .review-side-header .page-head .btn { padding: 8px 10px; font-size: 10px; white-space: normal; }
+    .review-notices:empty { display: none; }
+    .review-notices > * { margin-bottom: 8px; }
+    .review-side.panel-moves .moves-panel > summary { display: none; }
+    .review-side .move-list { max-height: none; }
+    .review-side .key-moments { max-height: none; }
+
     .move-list { max-height: 350px; overflow: auto; border: 1px solid var(--line-soft); border-radius: 10px; }
     .move-row { display: grid; grid-template-columns: 35px 1fr 1fr; gap: 5px; align-items: center; padding: 5px 8px; border-bottom: 1px solid var(--line-soft); font-size: 11px; }
     .move-row:last-child { border-bottom: 0; }
@@ -461,6 +507,15 @@
       .report-header { padding: 19px; }
       .toast-region { right: 13px; bottom: 13px; }
       .board-caption { font-size: 9px; }
+    }
+    @media (max-width: 900px) {
+      body.review-mode .view { overflow: auto; padding: 20px; }
+      body.review-mode .review-layout { flex: none; grid-template-columns: 1fr; height: auto; }
+      body.review-mode .review-board-card { height: auto; overflow: visible; }
+      body.review-mode .board-with-eval { flex: none; }
+      body.review-mode .board-with-eval .board-shell { width: min(100%, 650px); max-width: 650px; }
+      body.review-mode .review-side { height: auto; overflow: visible; }
+      body.review-mode .review-panel-body { flex: none; height: auto; max-height: none; overflow: visible; }
     }
     @media print {
       body { background: white; color: black; }
