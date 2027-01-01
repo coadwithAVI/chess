@@ -72,24 +72,30 @@ export function formatLine(moves) {
   return (moves || []).map((move) => `${move.label} ${move.san}`).join(' ');
 }
 
-/** Return one real legal capture, preferring the most valuable captured piece. */
-export function findLegalCapture(fen) {
+/** Return a real legal capture, optionally restricted to one destination square. */
+export function findLegalCapture(fen, targetSquare = null) {
   try {
     const chess = new Chess(fen);
     const captures = chess.moves({ verbose: true }).filter((move) => move.captured);
     if (!captures.length) return null;
     captures.sort((a, b) => (PIECE_VALUES[b.captured] || 0) - (PIECE_VALUES[a.captured] || 0));
-    return replayLine(fen, [uciFromVerbose(captures[0])], 1).moves[0] || null;
+    for (const candidate of captures) {
+      const replay = replayLine(fen, [uciFromVerbose(candidate)], 1).moves[0];
+      if (replay && (!targetSquare || replay.targetSquare === targetSquare || replay.to === targetSquare)) return replay;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-function bestMoveIdea(move) {
+function bestMoveIdea(move, line = []) {
   if (!move?.san) return 'No engine best move is saved for this position.';
-  if (move.mate) return `${move.san} is the engine’s mating move; the saved line shows the forcing finish.`;
+  if (move.mate) return line.length > 1
+    ? `${move.san} is the engine’s mating move; the saved line shows the forcing finish.`
+    : `${move.san} is the engine’s mating move.`;
   const reasons = [];
-  if (move.captured) reasons.push(`wins the ${colorName(move.targetPiece?.color)} ${pieceName(move.targetPiece)}`);
+  if (move.captured) reasons.push(`captures the ${colorName(move.targetPiece?.color)} ${pieceName(move.targetPiece)}`);
   if (move.check) reasons.push('gives check and forces a response');
   if (move.san.includes('=')) reasons.push('promotes the pawn');
   // Development and central pawn advances are derived from the legal move,
@@ -98,11 +104,18 @@ function bestMoveIdea(move) {
     const homeRank = move.color === 'w' ? 1 : 8;
     const fromRank = Number(move.from[1]);
     const toRank = Number(move.to[1]);
-    if (['n', 'b'].includes(move.byPiece.type) && fromRank === homeRank && toRank !== fromRank) {
+    const advances = move.color === 'w' ? toRank > fromRank : toRank < fromRank;
+    const centralFile = ['d', 'e'].includes(move.to[0]);
+    if (['n', 'b'].includes(move.byPiece.type) && fromRank === homeRank && advances) {
       reasons.push(`develops the ${colorName(move.color)} ${pieceName(move.byPiece)}`);
-    } else if (move.byPiece.type === 'p' && ((move.color === 'w' && toRank >= 4) || (move.color === 'b' && toRank <= 5))) {
-      reasons.push('advances a pawn toward the center');
+    } else if (move.byPiece.type === 'p' && centralFile && ((move.color === 'w' && toRank >= 4) || (move.color === 'b' && toRank <= 5))) {
+      reasons.push('advances a central pawn');
     }
+  }
+  // A quiet move can still have a concrete idea in the saved continuation.
+  // Describe that continuation factually instead of inventing a tactic label.
+  if (!reasons.length && line.length > 1) {
+    return `The engine prefers ${move.san}; its saved line continues with ${formatLine(line.slice(1))}.`;
   }
   if (reasons.length) return `${move.san} ${reasons.join(' and ')}.`;
   return `The engine prefers ${move.san}; compare its saved reply line with the move played.`;
@@ -118,6 +131,24 @@ function playedUci(move) {
   if (!move) return '';
   if (move.uci) return String(move.uci);
   return move.from && move.to ? `${move.from}${move.to}${move.promotion || ''}` : '';
+}
+
+function samePosition(first, second) {
+  const parts = (value) => String(value || '').split(' ').slice(0, 4).join(' ');
+  return Boolean(first && second) && parts(first) === parts(second);
+}
+
+/** Follow the piece moved in the played move through a saved reply line. */
+function playedPieceCaptureIndex(played, moves) {
+  if (!played) return -1;
+  let square = played.to;
+  const color = played.color;
+  for (let index = 0; index < moves.length; index++) {
+    const move = moves[index];
+    if (move.color !== color && move.captured && (move.targetSquare || move.to) === square) return index;
+    if (move.color === color && move.from === square) square = move.to;
+  }
+  return -1;
 }
 
 /**
@@ -137,10 +168,11 @@ export function buildTacticalReview({
   const currentFen = fen || playedMove?.after || playedMove?.before || new Chess().fen();
   const bestFen = playedMove?.before || currentFen;
   const bestEval = playedMove ? beforeEval : (positionEval || beforeEval);
-  const savedBestUcis = playedAnalysis?.bestLineUci?.length
-    ? playedAnalysis.bestLineUci
-    : bestEval?.pv?.length
-      ? bestEval.pv
+  // Prefer the full saved PV over the older four-ply SAN/UCI fallback.
+  const savedBestUcis = bestEval?.pv?.length
+    ? bestEval.pv
+    : playedAnalysis?.bestLineUci?.length
+      ? playedAnalysis.bestLineUci
       : bestEval?.bestLineUci?.length
         ? bestEval.bestLineUci
         : bestEval?.bestMove ? [bestEval.bestMove] : [];
@@ -154,37 +186,62 @@ export function buildTacticalReview({
     mate: savedBestSan.includes('#'),
   } : null);
   const themes = [...new Set([...(playedAnalysis?.themes || []), ...(positionEval?.themes || [])])];
-  const bestIdea = bestMoveIdea(bestMove);
+  const bestIdea = bestMoveIdea(bestMove, bestReplay.moves);
 
-  const afterReplay = playedMove && positionEval?.pv?.length
-    ? replayLine(currentFen, positionEval.pv, 8)
-    : { moves: [], complete: true, truncated: false };
+  const playedReplay = playedMove && playedUci(playedMove) && playedMove.before
+    ? replayLine(playedMove.before, [playedUci(playedMove)], 1)
+    : { moves: [], complete: false };
+  const played = playedReplay.moves[0] || null;
+  const playedPosition = Boolean(played && samePosition(currentFen, playedReplay.fen));
+  const afterReplay = playedMove && !playedPosition
+    ? { moves: [], complete: false, truncated: false }
+    : playedMove && positionEval?.pv?.length
+      ? replayLine(currentFen, positionEval.pv, 8)
+      : { moves: [], complete: true, truncated: false };
+
+  const playedCaptureIndex = playedPosition ? playedPieceCaptureIndex(played, afterReplay.moves) : -1;
+  const opponentMateIndex = playedPosition
+    ? afterReplay.moves.findIndex((move) => move.mate && move.color !== played.color)
+    : -1;
+  const engineCaptureIndex = afterReplay.moves.findIndex((move) => move.captured);
   let captureLine = [];
   let captureSource = null;
-  const engineCaptureIndex = afterReplay.moves.findIndex((move) => move.captured);
-  if (engineCaptureIndex >= 0) {
+  let captureTarget = null;
+
+  // Prefer evidence about the piece just moved. If that is unavailable, keep
+  // a separate, accurately labelled capture from the saved continuation.
+  if (playedCaptureIndex >= 0) {
+    captureLine = afterReplay.moves.slice(0, playedCaptureIndex + 1);
+    captureSource = 'engine';
+    captureTarget = 'played-piece';
+  } else if (engineCaptureIndex >= 0) {
     captureLine = afterReplay.moves.slice(0, engineCaptureIndex + 1);
     captureSource = 'engine';
+    captureTarget = 'other';
   } else if (!playedMove) {
     const bestCaptureIndex = bestReplay.moves.findIndex((move) => move.captured);
     if (bestCaptureIndex >= 0) {
       captureLine = bestReplay.moves.slice(0, bestCaptureIndex + 1);
       captureSource = 'engine';
+      captureTarget = 'other';
     }
   }
-  if (!captureLine.length && playedMove) {
-    const legalCapture = findLegalCapture(currentFen);
+  if (!captureLine.length && playedPosition) {
+    const legalPlayedCapture = findLegalCapture(currentFen, played.to);
+    const legalCapture = legalPlayedCapture || findLegalCapture(currentFen);
     if (legalCapture) {
       captureLine = [legalCapture];
       captureSource = 'legal';
+      captureTarget = legalPlayedCapture ? 'played-piece' : 'other';
     }
   }
   const capture = captureLine.find((move) => move.captured) || null;
+  const lossLine = opponentMateIndex >= 0 ? afterReplay.moves.slice(0, opponentMateIndex + 1) : [];
+  const forcedMate = Boolean(playedPosition && Number(positionEval?.mate) > 0);
+  const opponentMate = Boolean(playedPosition && (opponentMateIndex >= 0 || forcedMate));
+  const lossLineVerified = lossLine.length > 0 && afterReplay.complete && !afterReplay.truncated;
 
-  const playedReplay = playedMove && playedUci(playedMove) && playedMove.before
-    ? replayLine(playedMove.before, [playedUci(playedMove)], 1)
-    : { moves: [], complete: false };
-  const playedCapture = playedReplay.moves[0]?.captured ? playedReplay.moves[0] : null;
+  const playedCapture = played?.captured ? played : null;
   const classification = playedAnalysis?.classification || null;
   const isMistake = ['Inaccuracy', 'Mistake', 'Blunder'].includes(classification) || Boolean(playedAnalysis?.missedWin);
   const cpLoss = playedAnalysis && Number.isFinite(Number(playedAnalysis.cpLoss)) ? Number(playedAnalysis.cpLoss) : null;
@@ -206,25 +263,40 @@ export function buildTacticalReview({
     } else {
       explanation.push(`No saved engine best move is available for the position before ${playedMove.san}.`);
     }
+    if (opponentMate) {
+      if (lossLine.length) {
+        const mateClaim = forcedMate
+          ? 'the saved engine line gives the opponent a forced mate'
+          : 'the saved engine line ends in mate for the opponent';
+        explanation.push(`After ${playedMove.san}, ${mateClaim}: ${formatLine(lossLine)}.`);
+      } else {
+        explanation.push(`After ${playedMove.san}, the saved evaluation gives the opponent a forced mate, but no complete move order is saved.`);
+      }
+    }
+    if (capture && (!opponentMate || captureTarget === 'played-piece')) {
+      if (captureTarget === 'played-piece') {
+        const source = captureSource === 'legal'
+          ? `After ${playedMove.san}, a legal capture of the moved ${colorName(played?.color)} ${pieceName(played?.byPiece)} is available now`
+          : `After ${playedMove.san}, the moved ${colorName(played?.color)} ${pieceName(played?.byPiece)} is captured in the saved engine line`;
+        explanation.push(`${source}: ${formatLine(captureLine)}. ${captureDescription(capture)}.`);
+      } else {
+        const source = captureSource === 'legal'
+          ? `After ${playedMove.san || 'this position'}, a legal capture is available now`
+          : `After ${playedMove.san}, the saved engine continuation includes a capture`;
+        explanation.push(`${source}: ${formatLine(captureLine)}. ${captureDescription(capture)}.`);
+      }
+    } else if (isMistake && themes.includes('hanging piece') && !opponentMate) {
+      explanation.push('The saved heuristic flags an exposed piece, but the saved response line contains no capture; no capture is claimed here.');
+    }
   } else if (bestMove) {
     explanation.push(`Best-move idea: ${bestIdea}`);
   }
   if (playedCapture) explanation.push(`The played move captures the ${colorName(playedCapture.targetPiece?.color)} ${pieceName(playedCapture.targetPiece)} on ${playedCapture.targetSquare}.`);
-  if (capture) {
-    const source = captureSource === 'legal'
-      ? `After ${playedMove?.san || 'this position'}, a legal capture is available now`
-      : playedMove
-        ? `After ${playedMove.san}, the saved engine response includes a capture`
-        : 'The saved engine line includes a capture';
-    explanation.push(`${source}: ${formatLine(captureLine)}. ${captureDescription(capture)}.`);
-  } else if (isMistake && themes.includes('hanging piece')) {
-    explanation.push('The saved heuristic flags an exposed piece, but the saved response line contains no capture; no capture is claimed here.');
-  }
 
   const derivedThemes = [...themes];
   if (playedCapture || capture || /x/.test(bestMove?.san || playedAnalysis?.bestSan || '')) derivedThemes.push('capture');
   if (bestMove?.check) derivedThemes.push('check');
-  if (bestMove?.mate) derivedThemes.push('missed mate');
+  if (bestMove?.mate || forcedMate) derivedThemes.push('missed mate');
 
   return {
     bestMove,
@@ -238,11 +310,18 @@ export function buildTacticalReview({
     afterLine: afterReplay.moves,
     afterLineVerified: afterReplay.complete && !afterReplay.truncated && afterReplay.moves.length > 0,
     afterLineTruncated: afterReplay.truncated,
+    lossLine,
+    lossLineVerified,
+    lossLineTruncated: afterReplay.truncated,
+    opponentMate,
+    forcedMate,
     captureLine,
     capture,
     captureSource,
+    captureTarget,
     playedCapture,
     playedCaptureLine: playedCapture ? [playedCapture] : [],
+    playedPiece: played,
     explanation: explanation.join(' '),
     themes: [...new Set(derivedThemes)],
     classification,

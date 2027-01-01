@@ -77,7 +77,9 @@ rawCpLoss = max(0, before.cp + after.cp)
 
 This avoids two searches per move while preserving the eval swing. Mate scores remain in `beforeCp`, `afterCp`, and `mate`; aggregate `cpLoss` is capped at 1,000. Terminal checkmate/draw positions use explicit terminal evals instead of asking Stockfish to search a position with no legal move.
 
-The principal variation is replayed through chess.js before it is saved or shown as SAN. An invalid PV is truncated rather than displayed as a legal line.
+The principal variation is replayed through chess.js before it is saved or shown as SAN. An invalid PV is truncated rather than displayed as a legal line. Review prefers the full saved PV and falls back to older four-ply records when necessary.
+
+Tactic tiles distinguish a legal capture of the piece just moved, a capture in the saved engine continuation, and an opponent forced mate. Capture and mate sequences show their verified move order; legal-only captures are labelled as not engine-backed, and missing or truncated lines remain explicitly partial or unavailable instead of being presented as invented tactics.
 
 ## Review positions and annotations
 
